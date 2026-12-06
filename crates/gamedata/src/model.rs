@@ -825,8 +825,12 @@ impl Character {
             }
         }
 
+        // nearest first: whatever is behind is skipped without being coloured
+        let near = |t: &Tri| t.v.iter().map(|v| v.iz).sum::<f32>();
+        tris.sort_unstable_by(|a, b| near(b).total_cmp(&near(a)));
+
         // horizontal bands, one per core
-        let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8);
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4);
         let rows = h.div_ceil(threads).max(1);
         let mut out = vec![0u8; w * h * 4];
         std::thread::scope(|scope| {
@@ -865,11 +869,20 @@ fn fill(px: &mut [Pixel], w: usize, top: usize, t: &Tri) {
     // how b's and c's weights change per pixel
     let (bx, by) = ((c.y - a.y) / area, -(c.x - a.x) / area);
     let (cx, cy) = (-(b.y - a.y) / area, (b.x - a.x) / area);
+    // a weight below minus this at the pixel's corner is negative all over it
+    let (mb, mc, ma) = (bx.abs() + by.abs(), cx.abs() + cy.abs(), (bx + cx).abs() + (by + cy).abs());
+    let nearest = a.iz.max(b.iz).max(c.iz);
     for y in y0..y1 {
         for x in x0..x1 {
             let (dx, dy) = (x as f32 - a.x, y as f32 - a.y);
             let (wb, wc) = (dx * bx + dy * by, dx * cx + dy * cy);
+            if wb < -mb || wc < -mc || 1.0 - wb - wc < -ma {
+                continue;
+            }
             let p = &mut px[(y - top) * w + x];
+            if p.depth.iter().all(|d| *d >= nearest) {
+                continue; // wholly behind something
+            }
             let mut hit = [0f32; 4];
             let (mut n, mut sb, mut sc) = (0.0, 0.0, 0.0);
             for (k, (ox, oy)) in SAMPLES.iter().enumerate() {

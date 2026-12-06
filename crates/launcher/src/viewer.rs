@@ -24,12 +24,14 @@ pub struct Viewer {
     spinning: bool,
     started: Instant,
     last: Instant,
+    /// when the picture was drawn, and its size
+    drawn: Option<(Instant, [usize; 2])>,
 }
 
 impl Viewer {
     pub fn new() -> Self {
         let now = Instant::now();
-        Viewer { wardrobe: None, shown: None, character: None, texture: None, view: FRONT, spinning: true, started: now, last: now }
+        Viewer { wardrobe: None, shown: None, character: None, texture: None, view: FRONT, spinning: true, started: now, last: now, drawn: None }
     }
 
     fn load(&mut self, game: &GameInstall, dir: &str, look: &Appearance, peds: &[PedModel]) {
@@ -42,6 +44,7 @@ impl Viewer {
         }
         self.shown = Some(look.clone());
         self.character = None;
+        self.drawn = None;
         let Some((_, Ok(w))) = &mut self.wardrobe else { return };
         self.character = if let Some(name) = &look.custom {
             custom_skin(w, &game.root, name)
@@ -92,11 +95,16 @@ impl Viewer {
         let px = rect.size() * ui.ctx().pixels_per_point();
         let px = px * (MAX_PIXELS / (px.x * px.y)).sqrt().min(1.0);
         let (w, h) = (px.x.max(16.0) as usize, px.y.max(16.0) as usize);
-        let picture = c.render(w, h, self.view, self.started.elapsed().as_secs_f32());
-        let image = egui::ColorImage::from_rgba_premultiplied([w, h], &picture);
-        match &mut self.texture {
-            Some(t) => t.set(image, TextureOptions::LINEAR),
-            None => self.texture = Some(ui.ctx().load_texture("character", image, TextureOptions::LINEAR)),
+        // at a steady rate, however often the window itself repaints (mouse movement)
+        let fresh = self.drawn.is_some_and(|(at, size)| size == [w, h] && at.elapsed() < FRAME.mul_f32(0.8));
+        if !fresh {
+            self.drawn = Some((Instant::now(), [w, h]));
+            let picture = c.render(w, h, self.view, self.started.elapsed().as_secs_f32());
+            let image = egui::ColorImage::from_rgba_premultiplied([w, h], &picture);
+            match &mut self.texture {
+                Some(t) => t.set(image, TextureOptions::LINEAR),
+                None => self.texture = Some(ui.ctx().load_texture("character", image, TextureOptions::LINEAR)),
+            }
         }
         if let Some(t) = &self.texture {
             let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
@@ -104,9 +112,7 @@ impl Viewer {
         }
         ui.vertical_centered(|ui| ui.weak("Drag to turn · scroll to zoom · double-click to reset"));
         // no need to animate behind the game
-        if resp.dragged() {
-            ui.ctx().request_repaint();
-        } else if ui.input(|i| i.focused) {
+        if resp.dragged() || ui.input(|i| i.focused) {
             ui.ctx().request_repaint_after(FRAME);
         }
     }
