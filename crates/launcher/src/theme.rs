@@ -5,10 +5,12 @@ use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, Stroke, TextStyl
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
-pub const ACCENT: Color32 = Color32::from_rgb(64, 132, 255);
+/// The logo's sunset orange, and text readable on top of it.
+pub const ACCENT: Color32 = Color32::from_rgb(252, 140, 56);
+const ON_ACCENT: Color32 = Color32::BLACK;
 pub const GOOD: Color32 = Color32::from_rgb(52, 199, 89);
 pub const BAD: Color32 = Color32::from_rgb(235, 72, 72);
-pub const WARN: Color32 = Color32::from_rgb(255, 184, 48);
+pub const WARN: Color32 = Color32::from_rgb(255, 214, 64);
 
 /// 0 = unknown (let the windowing system decide), 1 = dark, 2 = light.
 static SYSTEM: AtomicU8 = AtomicU8::new(0);
@@ -114,8 +116,8 @@ fn style(dark: bool) -> egui::Style {
     v.menu_corner_radius = CornerRadius::same(10);
     v.override_text_color = None;
     v.hyperlink_color = ACCENT;
-    v.selection.bg_fill = ACCENT.linear_multiply(if dark { 0.55 } else { 0.35 });
-    v.selection.stroke = Stroke::new(1.0, ACCENT);
+    v.selection.bg_fill = ACCENT.linear_multiply(if dark { 0.3 } else { 0.35 });
+    v.selection.stroke = Stroke::new(1.0, if dark { ACCENT } else { Color32::BLACK });
     v.warn_fg_color = WARN;
     v.error_fg_color = BAD;
 
@@ -171,7 +173,7 @@ pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 
 /// Filled accent ("primary") button.
 pub fn primary(text: &str) -> egui::Button<'static> {
-    egui::Button::new(egui::RichText::new(text.to_string()).color(Color32::WHITE).strong()).fill(ACCENT)
+    egui::Button::new(egui::RichText::new(text.to_string()).color(ON_ACCENT).strong()).fill(ACCENT)
 }
 
 /// Filled button in a given colour (start = green, stop = red ...).
@@ -183,7 +185,7 @@ pub fn filled(text: &str, color: Color32) -> egui::Button<'static> {
 pub fn tab(ui: &mut egui::Ui, selected: bool, text: &str) -> egui::Response {
     let rt = egui::RichText::new(text).size(15.0);
     let b = if selected {
-        egui::Button::new(rt.color(Color32::WHITE).strong()).fill(ACCENT)
+        egui::Button::new(rt.color(ON_ACCENT).strong()).fill(ACCENT)
     } else {
         let dim = ui.visuals().widgets.noninteractive.fg_stroke.color.gamma_multiply(0.7);
         egui::Button::new(rt.color(dim)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)
