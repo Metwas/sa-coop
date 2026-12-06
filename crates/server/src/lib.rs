@@ -40,6 +40,8 @@ const PED_SPAWN_MAX: f32 = 120.0;
 /// A seat granted this recently is still being entered (walking to the door,
 /// jack animation): on-foot updates must not free it.
 const ENTER_GRACE: Duration = Duration::from_secs(12);
+/// How often everyone gets the seat/vehicle roster for desync repair.
+const ROSTER_EVERY: Duration = Duration::from_secs(5);
 pub const DEFAULT_SPAWN: Vec3 = Vec3::new(2495.0, -1687.0, 13.5); // Grove Street
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -211,6 +213,7 @@ struct Server {
     last_status: Instant,
     last_parked_send: Instant,
     last_owner_check: Instant,
+    last_roster: Instant,
     last_positions: Instant,
 }
 
@@ -319,6 +322,7 @@ impl Server {
             last_status: now,
             last_parked_send: now,
             last_owner_check: now,
+            last_roster: now,
             last_positions: now,
         };
         s.log(format!(
@@ -545,6 +549,37 @@ impl Server {
                 }
                 let at = p.pos;
                 self.relay_near(pid, at, &ServerMsg::PlayerCarCombat { id: pid, weapon: weapon.min(46), firing, aim });
+            }
+            ClientMsg::Hit { target, damage, weapon } => {
+                let (Some(p), Some(t)) = (self.players.get(&pid), self.players.get(&target)) else { return };
+                // sanity: near each other, plausible amount
+                if target == pid || p.pos.distance(t.pos) > 300.0 || !(0.0..=500.0).contains(&damage) {
+                    return;
+                }
+                self.send(target, ServerMsg::PlayerHit { from: pid, damage, weapon }, true);
+            }
+            ClientMsg::VehicleDamage { vehicle, damage } => {
+                let Some(owner) = self.vehicles.get(&vehicle).and_then(|v| v.owner) else { return };
+                if owner != pid && (0.0..=2000.0).contains(&damage) {
+                    self.send(owner, ServerMsg::VehicleDamage { vehicle, damage }, true);
+                }
+            }
+            ClientMsg::Projectile { weapon, pos, dir } => {
+                if matches!(weapon, 16 | 17 | 18 | 35 | 36) {
+                    self.relay_near(pid, pos, &ServerMsg::PlayerProjectile { id: pid, weapon, pos, dir });
+                }
+            }
+            ClientMsg::Wanted(level) => {
+                self.broadcast(ServerMsg::PlayerWanted { id: pid, level: level.min(6) }, true, Some(pid));
+            }
+            ClientMsg::WorldReport { hour, minute, weather } => {
+                // only the lowest-id player's world counts
+                if self.players.keys().min() == Some(&pid) {
+                    self.broadcast(ServerMsg::World { hour: Some(hour % 24), minute: minute % 60, weather: Some(weather) }, false, Some(pid));
+                }
+            }
+            ClientMsg::SetWorld { hour, weather } => {
+                self.broadcast(ServerMsg::World { hour: hour.map(|h| h % 24), minute: 0, weather }, true, Some(pid));
             }
             ClientMsg::VehicleSync(state) => {
                 let Some(v) = self.vehicles.get_mut(&state.id) else { return };
@@ -854,6 +889,12 @@ impl Server {
         self.step_missions();
         self.update_owners();
         self.broadcast_state();
+        if self.last_roster.elapsed() > ROSTER_EVERY {
+            self.last_roster = Instant::now();
+            let seats = self.players.iter().map(|(id, p)| (*id, p.vehicle)).collect();
+            let vehicles = self.vehicles.keys().copied().collect();
+            self.broadcast(ServerMsg::Roster { seats, vehicles }, false, None);
+        }
 
         // Reliability resends / bare acks.
         for p in self.players.values_mut() {

@@ -435,3 +435,30 @@ fn drive_by_shooting_relays() {
     b.wait(|m| matches!(m, ServerMsg::PlayerCarCombat { id, weapon: 29, firing: true, .. } if *id == a_id), "bob sees alice's drive-by");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn hits_world_and_roster_reach_the_right_players() {
+    let port = 47_799;
+    let dir = std::env::temp_dir().join(format!("sa-coop-test-hit-{}", std::process::id()));
+    let cfg = ServerConfig { name: "HIT".into(), port, master: false, data_dir: dir.clone(), game_dir: None, ..Default::default() };
+    let _server = start(cfg).expect("server start");
+    let mut a = TestClient::connect(port, "Alice");
+    let mut b = TestClient::connect(port, "Bob");
+    let (a_id, b_id) = (a.id, b.id);
+    let at = Vec3::new(2495.0, -1687.0, 13.5);
+    a.on_foot(at);
+    b.on_foot(at + Vec3::new(10.0, 0.0, 0.0));
+    std::thread::sleep(Duration::from_millis(150));
+    // the shooter decides: Bob gets Alice's hit
+    a.send(ClientMsg::Hit { target: b_id, damage: 25.0, weapon: 31 }, true);
+    b.wait(|m| matches!(m, ServerMsg::PlayerHit { from, weapon: 31, .. } if *from == a_id), "bob is hit by alice");
+    // a rocket shows up for Bob
+    a.send(ClientMsg::Projectile { weapon: 35, pos: at, dir: Vec3::new(1.0, 0.0, 0.0) }, true);
+    b.wait(|m| matches!(m, ServerMsg::PlayerProjectile { id, weapon: 35, .. } if *id == a_id), "bob sees alice's rocket");
+    // the lowest id's world is everyone's; a higher id's report is ignored
+    let (lo, hi) = if a_id < b_id { (&mut a, &mut b) } else { (&mut b, &mut a) };
+    lo.send(ClientMsg::WorldReport { hour: 21, minute: 30, weather: 8 }, false);
+    hi.wait(|m| matches!(m, ServerMsg::World { hour: Some(21), minute: 30, weather: Some(8) }), "world follows the leader");
+    hi.wait(|m| matches!(m, ServerMsg::Roster { seats, .. } if seats.len() == 2), "roster");
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -111,6 +111,18 @@ crates/injector     process launcher / DLL injector
 
 - **Interpolation:** every player and car update carries the sender's clock time. Other players are shown about 110 ms in the past, blending smoothly between real updates, the same way GTA Online does it. If updates stop, they keep moving for at most 250 ms. The server forwards each update the moment it arrives.
 - **Car ownership:** every player car has one owner whose game simulates it. That's the driver, or for an empty car, the nearest player within 150 m. Ownership only switches when someone is at least 8 m closer. The owner sends the car's state 10 times a second while it moves and every 2 s at rest, and everyone else follows. So a parked car you bump moves on everyone's screen.
+- **Hits are decided by the shooter:** if your bullet, swing, rocket or car hits another player's copy in your game, that's a hit, and their game applies the damage. Their copy's shots in your game can't hurt you.
+- **Rockets, grenades, molotovs and tear gas** are sent as events and launched in every game at once.
+- **Jumps, falls, climbs, knockdowns and deaths** are sent as actions and played on the copy at the real position.
+- **Cars:** the owner's health, burst tyres and explosion show for everyone. Damage you do to someone else's car goes to its owner.
+- **Wanted level:** when a nearby player's wanted level goes up, yours rises to match. Each game spawns its own police.
+- **Time and weather** follow the lowest-numbered player. The menu's Time and Weather options change it for everyone.
+- **Repair:** every 5 s the server sends who sits where and which cars exist. Clients fix seats and remove ghost cars.
+
+## Chat and saving
+
+- **T** opens chat. Enter sends; Esc, or Backspace on an empty line, cancels.
+- **F5** saves to save slot 8 (on foot, not during a mission). The game also autosaves there about 8 s after each mission ends. It's also in the F7 menu under World.
 
 ## Super powers
 

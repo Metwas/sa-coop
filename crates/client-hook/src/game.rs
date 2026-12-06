@@ -30,6 +30,63 @@ pub const CD_STREAM_SYNC_STUB: usize = 0x0040_6460;
 pub const FILEMGR_OPEN_STUB: usize = 0x0053_8900;
 /// CTheScripts::OnAMissionFlag (offset of the "on a mission" global) and ScriptSpace
 pub const ON_MISSION_FLAG: usize = 0x00A4_76AC;
+/// CPed::m_pLastEntityDamage: who hurt this ped last (ped or vehicle).
+pub const PED_LAST_DAMAGER: usize = 0x764;
+pub const PED_MAX_HEALTH: usize = 0x544;
+/// CPed::m_pVehicle (last/current vehicle)
+pub const PED_VEHICLE: usize = 0x58C;
+/// CVehicle::m_nVehicleSubClass (0 car, 1 monster truck, 2 quad, 11 trailer, ...)
+const VEH_SUBCLASS: usize = 0x594;
+/// CAutomobile::m_damageManager.m_anWheelsStatus[4] (0 ok, 1 burst, 2 missing)
+const VEH_WHEEL_STATUS: usize = 0x5A0 + 5;
+/// CWeather::NewWeatherType
+pub const WEATHER_NEW: usize = 0x00C8_131C;
+/// CProjectileInfo::AddProjectile(creator, type, pos, force, *dir, victim) (cdecl)
+const FN_ADD_PROJECTILE: usize = 0x0073_7C80;
+
+fn has_wheel_status(veh: usize) -> bool {
+    unsafe { matches!(read::<u32>(veh + VEH_SUBCLASS), 0 | 1 | 2 | 11) }
+}
+
+/// Burst-tyre bits of a car (see `VehicleState::tyres`).
+pub fn tyres(veh: usize) -> u8 {
+    if !has_wheel_status(veh) {
+        return 0;
+    }
+    (0..4).fold(0, |m, i| if unsafe { read::<u8>(veh + VEH_WHEEL_STATUS + i) } == 1 { m | 1 << i } else { m })
+}
+
+pub fn set_tyres(veh: usize, mask: u8) {
+    if !has_wheel_status(veh) {
+        return;
+    }
+    for i in 0..4 {
+        let cur = unsafe { read::<u8>(veh + VEH_WHEEL_STATUS + i) };
+        let want = mask & (1 << i) != 0;
+        if cur != 2 && (cur == 1) != want {
+            unsafe { write::<u8>(veh + VEH_WHEEL_STATUS + i, want as u8) };
+        }
+    }
+}
+
+/// Launch a projectile the way the game's own weapons do. `weapon` is the
+/// player's weapon (rocket launcher, grenade ...), converted here.
+pub fn add_projectile(creator: usize, weapon: u8, pos: Vec3, dir: Vec3) -> bool {
+    let (ty, force) = match weapon {
+        35 | 36 => (19u32, 0.0f32),
+        16..=18 => (weapon as u32, 0.65),
+        _ => return false,
+    };
+    unsafe {
+        // push $-1; jmp ... : the function we checked
+        if read::<[u8; 3]>(FN_ADD_PROJECTILE) != [0x6A, 0xFF, 0xE9] {
+            return false;
+        }
+        let d = [dir.x, dir.y, dir.z];
+        let f: extern "C" fn(usize, u32, f32, f32, f32, f32, *const [f32; 3], usize) -> u8 = std::mem::transmute(FN_ADD_PROJECTILE);
+        f(creator, ty, pos.x, pos.y, pos.z, force, &d, 0) != 0
+    }
+}
 pub const SCRIPT_SPACE: usize = 0x00A4_9960;
 /// C_PcSave::SaveSlot(slot) (thiscall on the PcSaveHelper at 0xC17034) and
 /// the slot-list refresh the pause menu calls after it.
@@ -272,6 +329,11 @@ pub unsafe fn active_weapon(ped: usize) -> (u32, u32, u32) {
     let w = ped + PED_WEAPONS + slot * 0x1C;
     (read::<u32>(w + 4), read::<u32>(w + 8), read::<u32>(w + 0xC))
 }
+/// Weapon type in the active slot.
+pub unsafe fn active_weapon_type(ped: usize) -> u8 {
+    let slot = (read::<u8>(ped + PED_ACTIVE_SLOT) as usize).min(12);
+    read::<u32>(ped + PED_WEAPONS + slot * 0x1C).min(46) as u8
+}
 pub const PAD_FIRE: usize = 0x22; // ButtonCircle
 /// CVehicle::m_nCreatedBy: 1 random traffic, 2 mission, 3 parked, 4 permanent
 pub const VEH_CREATED_BY: usize = 0x4A4;
@@ -499,6 +561,14 @@ pub mod op {
     pub const GET_CURRENT_CHAR_WEAPON: u16 = 0x0470;
     pub const TASK_PLAY_ANIM: u16 = 0x0605;
     pub const GET_SCRIPT_TASK_STATUS: u16 = 0x062E;
+    pub const IS_CHAR_PLAYING_ANIM: u16 = 0x0611;
+    pub const IS_CHAR_IN_WATER: u16 = 0x04AD;
+    pub const STORE_WANTED_LEVEL: u16 = 0x01C0;
+    pub const ALTER_WANTED_LEVEL_NO_DROP: u16 = 0x010E;
+    pub const IS_CAR_DEAD: u16 = 0x0119;
+    pub const EXPLODE_CAR: u16 = 0x020B;
+    pub const GET_TIME_OF_DAY: u16 = 0x00BF;
+    pub const SET_CHAR_SUFFERS_CRITICAL_HITS: u16 = 0x0446;
     pub const IS_PLAYER_PLAYING: u16 = 0x0256;
     pub const REQUEST_ANIMATION: u16 = 0x04ED;
     pub const HAS_ANIMATION_LOADED: u16 = 0x04EE;

@@ -496,7 +496,7 @@ fn build(peds: &[(u16, String)], clothes: &[(u8, String, String, String)], skins
         weather.push(act(name, Action::Weather(id)));
     }
     let world = sub(
-        "World (local only)",
+        "World (everyone)",
         vec![
             sub("Time", [(6u8, "Morning 06:00"), (12, "Noon 12:00"), (18, "Evening 18:00"), (21, "Night 21:00"), (0, "Midnight 00:00")].iter().map(|(h, n)| act(n, Action::Time(*h))).collect()),
             sub("Weather", weather),

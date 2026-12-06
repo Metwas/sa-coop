@@ -85,6 +85,10 @@ struct RemotePlayer {
     /// drive-by from their seat: (weapon, firing, aim, when)
     car_combat: Option<(u8, bool, Vec3, Instant)>,
     driveby_time: Instant,
+    /// ACT_* the copy is currently playing
+    act: u8,
+    /// last rocket/grenade they threw (their copy's damage counts as theirs a while)
+    proj_time: Instant,
 }
 
 struct NetVehicle {
@@ -157,6 +161,22 @@ struct OwnedLocal {
 }
 
 pub struct Sync {
+    /// chat line being typed (T opens, Enter sends, Esc cancels)
+    chat: Option<String>,
+    chat_keys: Vec<bool>,
+    chat_log: std::collections::VecDeque<String>,
+    /// damage our weapons did to other players' copies, not yet sent
+    hits_out: HashMap<PlayerId, (f32, u8)>,
+    hits_sent: Instant,
+    /// hits from others waiting to be applied to us
+    hits_in: Vec<(PlayerId, f32)>,
+    my_hp: (f32, f32),
+    killed_by: Option<(PlayerId, Instant)>,
+    wanted_sent: u8,
+    wanted_seen: HashMap<PlayerId, u8>,
+    wanted_enabled: bool,
+    world_sent: Instant,
+    roster_seat_mismatch: u8,
     was_on_mission: bool,
     autosave_at: Option<Instant>,
     f5_down: bool,
@@ -316,6 +336,19 @@ impl Sync {
             garage: load_garage(),
             car_ammo: (0, 0, 0),
             was_on_mission: false,
+            chat: None,
+            chat_keys: vec![false; 256],
+            chat_log: Default::default(),
+            hits_out: HashMap::new(),
+            hits_sent: past,
+            hits_in: Vec::new(),
+            my_hp: (-1.0, -1.0),
+            killed_by: None,
+            wanted_sent: 0,
+            wanted_seen: HashMap::new(),
+            wanted_enabled: false,
+            world_sent: past,
+            roster_seat_mismatch: 0,
             autosave_at: None,
             f5_down: false,
             car_shot: past,
@@ -398,7 +431,11 @@ impl Sync {
             Cmd::new(op::SET_CAR_DENSITY_MULTIPLIER).f(0.0).run();
             // Pedestrians come from the server too.
             Cmd::new(op::SET_PED_DENSITY_MULTIPLIER).f(0.0).run();
-            Cmd::new(op::SET_MAX_WANTED_LEVEL).i(0).run();
+            if !self.wanted_enabled {
+                // (earlier versions turned police off entirely)
+                Cmd::new(op::SET_MAX_WANTED_LEVEL).i(6).run();
+                self.wanted_enabled = true;
+            }
         }
 
         let in_car = Cmd::new(op::IS_CHAR_IN_ANY_CAR).i(pchar).run().cond;
@@ -441,6 +478,11 @@ impl Sync {
         self.apply_interpolation();
         self.send_owned_vehicles();
         self.update_remote_players(my_pos);
+        self.collect_hits(me_ptr);
+        self.guard_my_health(me_ptr, pchar);
+        self.send_vehicle_damage();
+        self.update_wanted_and_world();
+        self.update_chat();
         stage!("remote players done");
         self.purge_ambient_traffic(my_pos, car);
         self.update_net_peds(my_pos);
@@ -643,7 +685,7 @@ impl Sync {
             }
         }
         let action = self.menu.tick(&key_down);
-        crate::MENU_OPEN.store(self.menu.open, Ordering::Relaxed);
+        crate::MENU_OPEN.store(self.menu.open || self.chat.is_some(), Ordering::Relaxed);
         if let Some(a) = action {
             crate::log!("menu: {a:?}");
             self.run_menu_action(a, pchar, me, car);
@@ -846,11 +888,13 @@ impl Sync {
             }
             A::Time(h) => {
                 Cmd::new(op::SET_TIME_OF_DAY).i(h as i32).i(0).run();
-                self.menu.notify("Time set");
+                self.net.send(ClientMsg::SetWorld { hour: Some(h), weather: None }, true);
+                self.menu.notify("Time set for everyone");
             }
             A::Weather(w) => {
                 Cmd::new(op::FORCE_WEATHER_NOW).i(w as i32).run();
-                self.menu.notify("Weather set");
+                self.net.send(ClientMsg::SetWorld { hour: None, weather: Some(w) }, true);
+                self.menu.notify("Weather set for everyone");
             }
         }
     }
@@ -908,6 +952,8 @@ impl Sync {
                         timeline: Timeline::new(),
                         car_combat: None,
                         driveby_time: now - Duration::from_secs(10),
+                        act: 0,
+                        proj_time: now - Duration::from_secs(60),
                         name,
                         appearance,
                         ped: None,
@@ -1000,6 +1046,53 @@ impl Sync {
                     }
                 }
             }
+            ServerMsg::PlayerHit { from, damage, .. } => {
+                self.hits_in.push((from, damage));
+            }
+            ServerMsg::VehicleDamage { vehicle, damage } => {
+                if let Some((_, vp)) = veh_valid(self.vehicles.get(&vehicle).and_then(|v| v.handle)) {
+                    unsafe {
+                        let hp: f32 = crate::mem::read(vp + game::VEH_HEALTH);
+                        crate::mem::write::<f32>(vp + game::VEH_HEALTH, (hp - damage).max(0.0));
+                    }
+                }
+            }
+            ServerMsg::PlayerProjectile { id, weapon, pos, dir } => {
+                if let Some(rp) = self.players.get_mut(&id) {
+                    rp.proj_time = Instant::now();
+                    if let Some((_, pp)) = ped_valid(rp.ped) {
+                        let ok = game::add_projectile(pp, weapon, pos, dir);
+                        crate::log!("projectile from {id}: weapon {weapon} -> {ok}");
+                    }
+                }
+            }
+            ServerMsg::PlayerWanted { id, level } => {
+                let before = self.wanted_seen.insert(id, level).unwrap_or(0);
+                let mine = Cmd::new(op::STORE_WANTED_LEVEL).i(0).out(0).run().handle(0).max(0) as u8;
+                let near = self.players.get(&id).and_then(|rp| ped_valid(rp.ped)).is_some();
+                // only a rise spreads (so a player who loses the cops isn't dragged back)
+                if near && level > before && level > mine {
+                    Cmd::new(op::ALTER_WANTED_LEVEL_NO_DROP).i(0).i(level as i32).run();
+                    self.wanted_sent = level;
+                }
+            }
+            ServerMsg::World { hour, minute, weather } => {
+                if let Some(h) = hour {
+                    let r = Cmd::new(op::GET_TIME_OF_DAY).out(0).out(1).run();
+                    let (lh, lm) = (r.handle(0), r.handle(1));
+                    let diff = ((h as i32 * 60 + minute as i32) - (lh * 60 + lm)).rem_euclid(1440);
+                    if diff.min(1440 - diff) > 3 {
+                        Cmd::new(op::SET_TIME_OF_DAY).i(h as i32).i(minute as i32).run();
+                    }
+                }
+                if let Some(w) = weather {
+                    let cur = unsafe { crate::mem::read::<i16>(game::WEATHER_NEW) };
+                    if cur != w as i16 {
+                        Cmd::new(op::FORCE_WEATHER_NOW).i(w as i32).run();
+                    }
+                }
+            }
+            ServerMsg::Roster { seats, vehicles } => self.repair(seats, vehicles),
             ServerMsg::PlayerCarCombat { id, weapon, firing, aim } => {
                 if let Some(rp) = self.players.get_mut(&id) {
                     rp.car_combat = Some((weapon, firing, aim, Instant::now()));
@@ -1157,7 +1250,13 @@ impl Sync {
                     None => text,
                 };
                 crate::log!("[chat] {line}");
-                game::help_message(&line);
+                self.chat_log.push_back(line.clone());
+                while self.chat_log.len() > 5 {
+                    self.chat_log.pop_front();
+                }
+                if self.chat.is_none() && !self.menu.open {
+                    game::help_message(&line);
+                }
             }
             ServerMsg::Info(_) | ServerMsg::Pong { .. } => {}
         }
@@ -1689,6 +1788,7 @@ impl Sync {
                 up,
                 health: unsafe { crate::mem::read::<f32>(vp + game::VEH_HEALTH) },
                 handbrake: unsafe { game::handbrake(vp) },
+                tyres: game::tyres(vp),
                 t: now_ms() as u32,
                 ..Default::default()
             });
@@ -1702,28 +1802,28 @@ impl Sync {
     /// ray (their chest), else the first thing the ray hits, else 60 m out.
     /// (A point a fixed 40 m along the camera ray misses up close: the gun
     /// isn't where the camera is.)
-    fn precise_aim(&self, me: usize) -> Vec3 {
+    fn precise_aim(&self, me: usize) -> (Vec3, PlayerId) {
         let c = Cmd::new(op::GET_ACTIVE_CAMERA_COORDINATES).out(0).out(1).out(2).run();
         let p = Cmd::new(op::GET_ACTIVE_CAMERA_POINT_AT).out(0).out(1).out(2).run();
         let cam = Vec3::new(c.float(0), c.float(1), c.float(2));
         let dir = (Vec3::new(p.float(0), p.float(1), p.float(2)) - cam).normalized();
-        let mut best: Option<(f32, Vec3)> = None;
-        for rp in self.players.values() {
+        let mut best: Option<(f32, Vec3, PlayerId)> = None;
+        for (id, rp) in self.players.iter() {
             let Some((_, pp)) = ped_valid(rp.ped) else { continue };
             let chest = unsafe { game::position(pp) } + Vec3::new(0.0, 0.0, 0.3);
             let v = chest - cam;
             let t = v.x * dir.x + v.y * dir.y + v.z * dir.z;
-            if t > 1.0 && t < 150.0 && (v - dir * t).length() < 1.2 && best.is_none_or(|(bt, _)| t < bt) {
-                best = Some((t, chest));
+            if t > 1.0 && t < 150.0 && (v - dir * t).length() < 1.2 && best.is_none_or(|(bt, _, _)| t < bt) {
+                best = Some((t, chest, *id));
             }
         }
-        if let Some((_, p)) = best {
-            return p;
+        if let Some((_, p, id)) = best {
+            return (p, id);
         }
         // start just past our own body so the trace doesn't hit us
         let mine = unsafe { game::position(me) } - cam;
         let t0 = (mine.x * dir.x + mine.y * dir.y + mine.z * dir.z).max(0.0) + 1.0;
-        crate::powers::trace(cam + dir * t0, dir, 60.0)
+        (crate::powers::trace(cam + dir * t0, dir, 60.0), 0)
     }
 
     /// Shooting from a car: real shots (ammo going down) sent to the others.
@@ -1737,10 +1837,233 @@ impl Sync {
         let firing = weapon != 0 && self.car_shot.elapsed() < Duration::from_millis(300);
         let (was, at) = self.car_combat_sent;
         if firing != was || (firing && at.elapsed() > Duration::from_millis(150)) {
-            let aim = if firing { self.precise_aim(me) } else { Vec3::ZERO };
+            let aim = if firing { self.precise_aim(me).0 } else { Vec3::ZERO };
             self.net.send(ClientMsg::CarCombat { weapon, firing, aim }, false);
             self.car_combat_sent = (firing, Instant::now());
         }
+    }
+
+    /// Our weapons hurt another player's copy: that's a hit, decided here.
+    fn collect_hits(&mut self, me: usize) {
+        let my_car = unsafe { crate::mem::read::<usize>(me + game::PED_VEHICLE) };
+        let weapon = unsafe { game::active_weapon_type(me) };
+        for (id, rp) in self.players.iter() {
+            let Some((_, pp)) = ped_valid(rp.ped) else { continue };
+            unsafe {
+                let hp: f32 = crate::mem::read(pp + game::PED_HEALTH);
+                if hp >= STANDIN_HEALTH - 0.5 {
+                    continue;
+                }
+                let by: usize = crate::mem::read(pp + game::PED_LAST_DAMAGER);
+                if hp > 0.0 && (by == me || (by != 0 && by == my_car)) {
+                    let e = self.hits_out.entry(*id).or_insert((0.0, weapon));
+                    e.0 += STANDIN_HEALTH - hp;
+                    e.1 = weapon;
+                }
+                crate::mem::write::<f32>(pp + game::PED_HEALTH, STANDIN_HEALTH);
+            }
+        }
+        if !self.hits_out.is_empty() && self.hits_sent.elapsed() > Duration::from_millis(100) {
+            for (target, (damage, weapon)) in self.hits_out.drain() {
+                self.net.send(ClientMsg::Hit { target, damage, weapon }, true);
+            }
+            self.hits_sent = Instant::now();
+        }
+    }
+
+    /// Damage the other players' copies do to us in our own game is cancelled
+    /// (their game decides, and sends PlayerHit); those hits are applied here.
+    fn guard_my_health(&mut self, me: usize, pchar: Handle) {
+        unsafe {
+            let (hp, ar): (f32, f32) = (crate::mem::read(me + game::PED_HEALTH), crate::mem::read(me + game::PED_ARMOR));
+            let (php, par) = self.my_hp;
+            if php > 0.0 && (hp < php - 0.01 || ar < par - 0.01) {
+                let by: usize = crate::mem::read(me + game::PED_LAST_DAMAGER);
+                let from_copy = by != 0
+                    && self.players.values().any(|rp| {
+                        let busy = rp.state.firing || rp.proj_time.elapsed() < Duration::from_secs(4) || rp.car_combat.is_some_and(|c| c.1 && c.3.elapsed() < Duration::from_secs(1));
+                        busy && ped_valid(rp.ped).is_some_and(|(_, pp)| pp == by || crate::mem::read::<usize>(pp + game::PED_VEHICLE) == by)
+                    });
+                if from_copy && hp > 0.0 {
+                    crate::mem::write::<f32>(me + game::PED_HEALTH, php);
+                    crate::mem::write::<f32>(me + game::PED_ARMOR, par);
+                }
+            }
+            for (from, dmg) in std::mem::take(&mut self.hits_in) {
+                let (mut hp, mut ar): (f32, f32) = (crate::mem::read(me + game::PED_HEALTH), crate::mem::read(me + game::PED_ARMOR));
+                if hp <= 0.0 {
+                    continue;
+                }
+                let soak = dmg.min(ar);
+                ar -= soak;
+                hp -= dmg - soak;
+                crate::mem::write::<f32>(me + game::PED_ARMOR, ar);
+                if hp <= 0.0 {
+                    Cmd::new(op::SET_CHAR_HEALTH).i(pchar).i(0).run();
+                    self.killed_by = Some((from, Instant::now()));
+                    let name = self.players.get(&from).map(|p| p.name.clone()).unwrap_or_else(|| "someone".into());
+                    self.net.send(ClientMsg::Chat(format!("* was wasted by {name}")), true);
+                } else {
+                    crate::mem::write::<f32>(me + game::PED_HEALTH, hp);
+                }
+            }
+            self.my_hp = (crate::mem::read(me + game::PED_HEALTH), crate::mem::read(me + game::PED_ARMOR));
+        }
+    }
+
+    /// Damage we did to cars other players simulate goes to their owner.
+    fn send_vehicle_damage(&mut self) {
+        let list = CAR_DAMAGE.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default();
+        // only count it while we're actually fighting (not the car's own bumps)
+        let fighting = self.last_shot.elapsed() < Duration::from_secs(1) || self.car_shot.elapsed() < Duration::from_secs(1) || self.fire_pressed.elapsed() < Duration::from_secs(2);
+        if !fighting {
+            return;
+        }
+        let mut sum: HashMap<VehicleId, f32> = HashMap::new();
+        for (id, d) in list {
+            *sum.entry(id).or_default() += d;
+        }
+        for (vehicle, damage) in sum {
+            let other_owner = self.vehicles.get(&vehicle).is_some_and(|v| v.owner.is_some() && v.owner != self.my_id && !v.traffic);
+            if other_owner {
+                self.net.send(ClientMsg::VehicleDamage { vehicle, damage }, true);
+            }
+        }
+    }
+
+    /// Wanted level out to the others; the lowest-id player's clock and weather.
+    fn update_wanted_and_world(&mut self) {
+        let lvl = Cmd::new(op::STORE_WANTED_LEVEL).i(0).out(0).run().handle(0).clamp(0, 6) as u8;
+        if lvl != self.wanted_sent {
+            self.wanted_sent = lvl;
+            self.net.send(ClientMsg::Wanted(lvl), true);
+        }
+        let Some(me) = self.my_id else { return };
+        let leader = self.players.keys().all(|id| *id > me);
+        if leader && self.world_sent.elapsed() > Duration::from_secs(5) {
+            self.world_sent = Instant::now();
+            let r = Cmd::new(op::GET_TIME_OF_DAY).out(0).out(1).run();
+            let weather = unsafe { crate::mem::read::<i16>(game::WEATHER_NEW) }.clamp(0, 255) as u8;
+            self.net.send(ClientMsg::WorldReport { hour: r.handle(0).clamp(0, 23) as u8, minute: r.handle(1).clamp(0, 59) as u8, weather }, false);
+        }
+    }
+
+    /// The server's view of seats and cars, every 5 s: fix what drifted.
+    fn repair(&mut self, seats: Vec<(PlayerId, Option<(VehicleId, Seat)>)>, vehicles: Vec<VehicleId>) {
+        let alive: std::collections::HashSet<VehicleId> = vehicles.into_iter().collect();
+        let ghosts: Vec<VehicleId> = self
+            .vehicles
+            .iter()
+            .filter(|(id, v)| !alive.contains(id) && v.target_time.elapsed() > Duration::from_secs(6))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ghosts {
+            crate::log!("repair: removing ghost vehicle {id}");
+            self.remove_vehicle(id);
+        }
+        for (pid, seat) in seats {
+            if Some(pid) == self.my_id {
+                // server thinks we're in a car we've left: tell it again
+                match (seat, self.my_seat, self.entering.is_some()) {
+                    (Some((vid, _)), None, false) => {
+                        self.roster_seat_mismatch += 1;
+                        if self.roster_seat_mismatch >= 2 {
+                            crate::log!("repair: server had us in {vid}, sending exit");
+                            self.net.send(ClientMsg::ExitVehicle { vehicle: vid }, true);
+                            self.roster_seat_mismatch = 0;
+                        }
+                    }
+                    _ => self.roster_seat_mismatch = 0,
+                }
+                continue;
+            }
+            let who = Some(Occupant::Player(pid));
+            for (vid, v) in self.vehicles.iter_mut() {
+                let here = seat.filter(|(sv, _)| sv == vid).map(|(_, s)| s);
+                let is_driver = here == Some(Seat::Driver);
+                if is_driver != (v.driver == who) {
+                    crate::log!("repair: player {pid} driver of {vid} -> {is_driver}");
+                    if is_driver {
+                        v.driver = who;
+                    } else {
+                        v.driver = None;
+                    }
+                }
+                for (i, p) in v.passengers.iter_mut().enumerate() {
+                    let should = here == Some(Seat::Passenger(i as u8));
+                    if should != (*p == who) {
+                        crate::log!("repair: player {pid} passenger {i} of {vid} -> {should}");
+                        *p = if should { who } else { None };
+                    }
+                }
+            }
+        }
+    }
+
+    /// T: type a chat line (Enter sends, Esc or Backspace on empty cancels).
+    fn update_chat(&mut self) {
+        let edge = |keys: &mut Vec<bool>, vk: i32| {
+            let d = key_down(vk);
+            let fresh = d && !keys[vk as usize];
+            keys[vk as usize] = d;
+            fresh
+        };
+        let Some(mut line) = self.chat.take() else {
+            if edge(&mut self.chat_keys, 0x54) && !self.menu.open {
+                // swallow the T itself, start typing
+                for vk in 0..256 {
+                    self.chat_keys[vk] = key_down(vk as i32);
+                }
+                self.chat = Some(String::new());
+            }
+            return;
+        };
+        let shift = key_down(0x10);
+        let mut done = false;
+        let mut send = false;
+        for vk in 0..256i32 {
+            if !edge(&mut self.chat_keys, vk) {
+                continue;
+            }
+            let c = match vk {
+                0x41..=0x5A => Some(if shift { vk as u8 as char } else { (vk as u8 + 32) as char }),
+                0x30..=0x39 => Some(if shift { b")!@#$%^&*("[(vk - 0x30) as usize] as char } else { vk as u8 as char }),
+                0x20 => Some(' '),
+                0xBC => Some(','),
+                0xBE => Some('.'),
+                0xBF => Some(if shift { '?' } else { '/' }),
+                0xBA => Some(if shift { ':' } else { ';' }),
+                0xDE => Some(if shift { '"' } else { '\'' }),
+                0xBD => Some(if shift { '_' } else { '-' }),
+                0xBB => Some(if shift { '+' } else { '=' }),
+                _ => None,
+            };
+            match (vk, c) {
+                (_, Some(c)) if line.len() < 100 => line.push(c),
+                (0x08, _) => {
+                    if line.pop().is_none() {
+                        done = true;
+                    }
+                }
+                (0x0D, _) => {
+                    done = true;
+                    send = true;
+                }
+                (0x1B, _) => done = true,
+                _ => {}
+            }
+        }
+        if done {
+            game::clear_help();
+            if send && !line.trim().is_empty() {
+                self.net.send(ClientMsg::Chat(line.trim().to_string()), true);
+            }
+            return;
+        }
+        let mut text: String = self.chat_log.iter().map(|l| format!("{l}~n~")).collect();
+        text.push_str(&format!("~y~Say:~w~ {line}_"));
+        game::help_box(&text);
+        self.chat = Some(line);
     }
 
     /// F5 quicksave, and an autosave a few seconds after each mission ends.
@@ -1916,6 +2239,7 @@ impl Sync {
                         brake: crate::mem::read::<f32>(vp + game::VEH_BRAKE),
                         handbrake: game::handbrake(vp),
                         t: now_ms() as u32,
+                        tyres: game::tyres(vp),
                     };
                     // Our own record follows the car too, so nothing ever pulls it back
                     // to where we got in (e.g. right after we climb out).
@@ -1960,7 +2284,15 @@ impl Sync {
                     } else {
                         self.last_shot.elapsed() < Duration::from_millis(250)
                     };
-                    let aim = if aiming || firing { self.precise_aim(me) } else { Vec3::ZERO };
+                    let (aim, aim_at) = if aiming || firing { self.precise_aim(me) } else { (Vec3::ZERO, 0) };
+                    // rockets and grenades travel as events, launched in everyone's game at once
+                    if shot && matches!(weapon, 16..=18 | 35 | 36) {
+                        let from = game::position(me) + Vec3::new(0.0, 0.0, 0.6);
+                        let to = if aim == Vec3::ZERO { self.precise_aim(me).0 } else { aim };
+                        let dir = (to - from).normalized();
+                        self.net.send(ClientMsg::Projectile { weapon, pos: from + dir * 0.8, dir }, true);
+                    }
+                    let act = my_act(pchar, me);
                     self.net.send(
                         ClientMsg::OnFoot(OnFootState {
                             pos: game::position(me),
@@ -1976,6 +2308,8 @@ impl Sync {
                             aim,
                             power: self.powers.flags(),
                             t: now_ms() as u32,
+                            act,
+                            aim_at,
                         }),
                         false,
                     );
@@ -2208,6 +2542,13 @@ impl Sync {
                 let age = rp.state_time.elapsed().as_secs_f32().min(0.4);
                 crate::powers::steer_flying_remote(ped, pp, rp.state.pos + rp.state.vel * age, rp.state.vel, rp.state.heading);
                 continue;
+            }
+            if remote_act(rp, ped, pp) {
+                continue; // jumping, falling, climbing, knocked down, dead
+            }
+            if rp.state.aim_at != 0 && Some(rp.state.aim_at) == self.my_id {
+                // aiming at us: track where we are on this screen, not a stale point
+                rp.state.aim = my_pos + Vec3::new(0.0, 0.0, 0.3);
             }
             if remote_combat(rp, ped, pp, my_pos) {
                 continue; // combat tasks own the ped this frame
@@ -2554,7 +2895,16 @@ fn spawn_remote_ped(rp: &mut RemotePlayer, at: Vec3, can_build_cj: bool, local_i
         return;
     }
     // Damage is owned by each player's own client; the stand-in is immune locally.
-    Cmd::new(op::SET_CHAR_PROOFS).i(h).b(true).b(true).b(true).b(true).b(true).run();
+    // Bullets, explosions and melee land on it so the shooter's game can see
+    // the hit (collect_hits); its health is topped up every frame.
+    Cmd::new(op::SET_CHAR_PROOFS).i(h).b(false).b(true).b(false).b(true).b(false).run();
+    Cmd::new(op::SET_CHAR_SUFFERS_CRITICAL_HITS).i(h).b(false).run();
+    if let Some(p) = game::ped_ptr(h) {
+        unsafe {
+            crate::mem::write::<f32>(p + game::PED_MAX_HEALTH, STANDIN_HEALTH);
+            crate::mem::write::<f32>(p + game::PED_HEALTH, STANDIN_HEALTH);
+        }
+    }
     // It fires where the real player aimed: no NPC spread, no NPC fire delay.
     Cmd::new(op::SET_CHAR_ACCURACY).i(h).i(100).run();
     Cmd::new(op::SET_CHAR_SHOOT_RATE).i(h).i(100).run();
@@ -2609,23 +2959,8 @@ fn remote_combat(rp: &mut RemotePlayer, ped: Handle, pp: usize, my_pos: Vec3) ->
             Cmd::new(op::TASK_PLAY_ANIM).i(ped).s(anim).s(block).f(8.0).b(false).b(false).b(false).b(false).i(-1).run();
             rp.combat_time = Instant::now();
             rp.task_mode = -1;
-            // In reach and in front of them => you get hit.
-            let (fx, fy) = dir_from_heading(s.heading);
-            let d = my_pos - s.pos;
-            let dist = d.length_2d();
-            if dist < 1.8 && d.z.abs() < 1.5 && (d.x * fx + d.y * fy) / dist.max(0.01) > 0.4 {
-                let dmg = match s.weapon {
-                    0 | 1 => 5,
-                    9 => 30,
-                    8 => 25,
-                    _ => 12,
-                };
-                if let Some(me) = game::player_ped() {
-                    let hp: f32 = unsafe { crate::mem::read(me + game::PED_HEALTH) };
-                    let pchar = game::player_char();
-                    Cmd::new(op::SET_CHAR_HEALTH).i(pchar).i((hp as i32 - dmg).max(0)).run();
-                }
-            }
+            // (damage is decided by the attacker's game and arrives as PlayerHit)
+            let _ = my_pos;
             return true;
         }
         return rp.combat_time.elapsed() < Duration::from_millis(400);
@@ -2636,8 +2971,10 @@ fn remote_combat(rp: &mut RemotePlayer, ped: Handle, pp: usize, my_pos: Vec3) ->
         if (s.pos - cur).length_2d() > 1.5 {
             Cmd::new(op::SET_CHAR_COORDINATES).i(ped).f(s.pos.x).f(s.pos.y).f(s.pos.z - 1.0).run();
         }
-        let op_code = if s.firing { op::TASK_SHOOT_AT_COORD } else { op::TASK_AIM_GUN_AT_COORD };
-        let mode = if s.firing { -3 } else { -2 };
+        // rockets/grenades arrive as projectile events: the copy only aims
+        let fires = s.firing && !matches!(s.weapon, 16..=18 | 35 | 36);
+        let op_code = if fires { op::TASK_SHOOT_AT_COORD } else { op::TASK_AIM_GUN_AT_COORD };
+        let mode = if fires { -3 } else { -2 };
         if rp.task_mode != mode || rp.combat_time.elapsed() > Duration::from_millis(250) || s.aim.distance(rp.task_target) > 1.0 {
             Cmd::new(op_code).i(ped).f(s.aim.x).f(s.aim.y).f(s.aim.z).i(1000).run();
             rp.combat_time = Instant::now();
@@ -2651,6 +2988,112 @@ fn remote_combat(rp: &mut RemotePlayer, ped: Handle, pp: usize, my_pos: Vec3) ->
         rp.task_mode = 0;
     }
     false
+}
+
+const STANDIN_HEALTH: f32 = 1000.0;
+
+/// Health written to followed cars last frame (by car pointer), and damage we
+/// did to them since, for `Sync::send_vehicle_damage`.
+static CAR_HEALTH: std::sync::Mutex<Vec<(usize, f32)>> = std::sync::Mutex::new(Vec::new());
+static CAR_DAMAGE: std::sync::Mutex<Vec<(VehicleId, f32)>> = std::sync::Mutex::new(Vec::new());
+
+/// A car someone else simulates: their health, burst tyres and explosion.
+unsafe fn follow_damage(id: VehicleId, h: Handle, ptr: usize, t: &VehicleState) {
+    let cur: f32 = crate::mem::read(ptr + game::VEH_HEALTH);
+    if let Ok(mut list) = CAR_HEALTH.lock() {
+        if let Some(e) = list.iter_mut().find(|e| e.0 == ptr) {
+            if cur < e.1 - 1.0 && e.1 > 0.0 {
+                if let Ok(mut d) = CAR_DAMAGE.lock() {
+                    d.push((id, e.1 - cur));
+                }
+            }
+            e.1 = t.health;
+        } else {
+            list.push((ptr, t.health));
+            if list.len() > 64 {
+                list.remove(0);
+            }
+        }
+    }
+    if t.t == 0 {
+        return; // no real state yet
+    }
+    if t.health <= 0.0 {
+        if !Cmd::new(op::IS_CAR_DEAD).i(h).run().cond {
+            Cmd::new(op::EXPLODE_CAR).i(h).run();
+        }
+        return;
+    }
+    crate::mem::write::<f32>(ptr + game::VEH_HEALTH, t.health);
+    game::set_tyres(ptr, t.tyres);
+}
+
+/// What our own body is doing, for `OnFootState::act`.
+fn my_act(pchar: Handle, me: usize) -> u8 {
+    use protocol::*;
+    let hp: f32 = unsafe { crate::mem::read(me + game::PED_HEALTH) };
+    if hp < 1.0 || Cmd::new(op::IS_CHAR_DEAD).i(pchar).run().cond {
+        return ACT_DEAD;
+    }
+    if Cmd::new(op::IS_CHAR_IN_WATER).i(pchar).run().cond {
+        return ACT_SWIM;
+    }
+    let any = |names: &[&str]| names.iter().any(|n| Cmd::new(op::IS_CHAR_PLAYING_ANIM).i(pchar).s(n).run().cond);
+    if any(&["getup", "getup_front"]) {
+        ACT_GETUP
+    } else if any(&[
+        "KO_skid_back", "KO_skid_front", "KO_shot_front", "KO_shot_face", "KO_shot_stom", "KO_spin_L", "KO_spin_R", "KD_left", "KD_right",
+        "FLOOR_hit", "FLOOR_hit_f", "FALL_back", "FALL_front", "FALL_collapse", "BIKE_fall_off", "CAR_fallout_LHS", "CAR_fallout_RHS", "EV_dive",
+    ]) {
+        ACT_DOWN
+    } else if any(&["CLIMB_jump", "CLIMB_Pull", "CLIMB_Stand", "CLIMB_idle", "CLIMB_jump_B", "CLIMB_Stand_finish"]) {
+        ACT_CLIMB
+    } else if any(&["JUMP_launch", "JUMP_launch_R", "JUMP_glide"]) {
+        ACT_JUMP
+    } else if any(&["FALL_fall", "FALL_glide", "FALL_skyDive"]) {
+        ACT_FALL
+    } else {
+        ACT_NONE
+    }
+}
+
+/// Play the same jump / fall / climb / knockdown / death as the real player,
+/// pinned to their real position (walking there would float up walls).
+fn remote_act(rp: &mut RemotePlayer, ped: Handle, pp: usize) -> bool {
+    use protocol::*;
+    let act = rp.state.act;
+    if act == ACT_NONE || act == ACT_SWIM {
+        if rp.act != ACT_NONE && rp.act != ACT_SWIM {
+            Cmd::new(op::CLEAR_CHAR_TASKS).i(ped).run();
+            rp.task_mode = 0;
+        }
+        rp.act = act;
+        return false;
+    }
+    if act != rp.act {
+        rp.act = act;
+        let (anim, looped, hold) = match act {
+            ACT_JUMP => ("JUMP_launch", false, true),
+            ACT_FALL => ("FALL_fall", true, false),
+            ACT_CLIMB => ("CLIMB_Pull", false, true),
+            ACT_DOWN => ("KO_skid_back", false, true),
+            ACT_DEAD => ("KO_shot_front", false, true),
+            _ => ("getup", false, true),
+        };
+        Cmd::new(op::TASK_PLAY_ANIM).i(ped).s(anim).s("PED").f(6.0).b(looped).b(false).b(false).b(hold).i(-1).run();
+        rp.task_mode = -5;
+    }
+    let p = rp.state.pos;
+    unsafe {
+        let m = game::matrix(pp);
+        if m != 0 && (game::position(pp).distance(p) > 0.15) {
+            crate::mem::write::<f32>(m + game::MAT_POS, p.x);
+            crate::mem::write::<f32>(m + game::MAT_POS + 4, p.y);
+            crate::mem::write::<f32>(m + game::MAT_POS + 8, p.z);
+        }
+    }
+    Cmd::new(op::SET_CHAR_HEADING).i(ped).f(deg(rp.state.heading)).run();
+    true
 }
 
 /// A seated stand-in mirrors the real player's drive-by: weapon out and
@@ -3094,6 +3537,7 @@ unsafe fn steer_traffic(v: &mut NetVehicle, h: Handle, ptr: usize, my_pos: Vec3)
 /// Player-driven car on someone else's machine.
 unsafe fn steer_remote_vehicle(v: &mut NetVehicle, h: Handle, ptr: usize) {
     let t = v.target;
+    follow_damage(v.target.id, h, ptr, &t);
     // Remote-controlled: no local AI braking against us; the driver's real
     // inputs turn the wheels and light the brake lamps.
     game::set_status(ptr, game::STATUS_PLAYER_REMOTE);

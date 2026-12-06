@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ops::{Add, Mul, RangeInclusive, Sub};
 use std::time::{Duration, Instant};
 
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 pub const DEFAULT_PORT: u16 = 7777;
 /// LAN discovery broadcasts a `Discover` to every port in this range.
 pub const DISCOVERY_PORTS: RangeInclusive<u16> = 7777..=7786;
@@ -178,7 +178,22 @@ pub struct OnFootState {
     pub power: u8,
     /// sender's clock (ms) when this was captured, for interpolation (0 = untimed)
     pub t: u32,
+    /// what the body is doing beyond walking: ACT_*
+    pub act: u8,
+    /// the player the crosshair is on (0 = none), so the copy aims at them
+    /// wherever they are on the receiver's screen
+    pub aim_at: PlayerId,
 }
+
+/// `OnFootState::act` values.
+pub const ACT_NONE: u8 = 0;
+pub const ACT_JUMP: u8 = 1;
+pub const ACT_FALL: u8 = 2;
+pub const ACT_CLIMB: u8 = 3;
+pub const ACT_SWIM: u8 = 4;
+pub const ACT_DOWN: u8 = 5;
+pub const ACT_DEAD: u8 = 6;
+pub const ACT_GETUP: u8 = 7;
 
 /// `OnFootState::power` bits.
 pub const POWER_FLYING: u8 = 1;
@@ -205,6 +220,8 @@ pub struct VehicleState {
     pub handbrake: bool,
     /// sender's clock (ms) when this was captured, for interpolation (0 = untimed)
     pub t: u32,
+    /// burst tyres, bit per wheel (front-left, rear-left, front-right, rear-right)
+    pub tyres: u8,
 }
 
 /// Server-simulated traffic car. Clients spawn and steer these; they never run
@@ -342,6 +359,18 @@ pub enum ClientMsg {
     Driving(VehicleState),
     /// Shooting from a vehicle (driver or passenger drive-by).
     CarCombat { weapon: u8, firing: bool, aim: Vec3 },
+    /// Our shot/swing/explosion hurt another player's copy in our game. The
+    /// shooter decides hits; the victim's game applies this.
+    Hit { target: PlayerId, damage: f32, weapon: u8 },
+    /// We damaged a car someone else simulates (its owner applies it).
+    VehicleDamage { vehicle: VehicleId, damage: f32 },
+    /// We threw/fired a projectile (rocket, grenade, molotov, tear gas).
+    Projectile { weapon: u8, pos: Vec3, dir: Vec3 },
+    Wanted(u8),
+    /// The lowest-id player's clock and weather, every few seconds.
+    WorldReport { hour: u8, minute: u8, weather: u8 },
+    /// Mod menu: change time and/or weather for everyone.
+    SetWorld { hour: Option<u8>, weather: Option<u8> },
     /// State of an empty car whose physics we own (see `ServerMsg::VehicleOwner`).
     VehicleSync(VehicleState),
     /// Passenger heartbeat (lets the server know where we are).
@@ -386,6 +415,17 @@ pub enum ServerMsg {
     PlayerAppearance { id: PlayerId, appearance: Appearance },
     PlayerOnFoot { id: PlayerId, state: OnFootState },
     PlayerCarCombat { id: PlayerId, weapon: u8, firing: bool, aim: Vec3 },
+    /// `from` hit you.
+    PlayerHit { from: PlayerId, damage: f32, weapon: u8 },
+    /// Someone damaged a car you simulate.
+    VehicleDamage { vehicle: VehicleId, damage: f32 },
+    PlayerProjectile { id: PlayerId, weapon: u8, pos: Vec3, dir: Vec3 },
+    PlayerWanted { id: PlayerId, level: u8 },
+    /// Time/weather to follow (`hour` None = leave the clock alone).
+    World { hour: Option<u8>, minute: u8, weather: Option<u8> },
+    /// Every few seconds: who sits where and which cars exist, so clients
+    /// can repair anything that drifted.
+    Roster { seats: Vec<(PlayerId, Option<(VehicleId, Seat)>)>, vehicles: Vec<VehicleId> },
     /// Whose game simulates this empty car (the nearest player); everyone else
     /// follows that player's updates.
     VehicleOwner { id: VehicleId, owner: Option<PlayerId> },
