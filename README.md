@@ -1,0 +1,150 @@
+# SA Co-op
+
+A co-op multiplayer mod for **GTA San Andreas**, written in Rust.
+
+| Piece | What it does |
+|---|---|
+| `sa-coop` (launcher GUI) | Pick a character (any base-game ped or CJ with custom clothes), browse LAN servers or a master server list, host a server, and launch the game. |
+| `sa-coop-server` | Headless dedicated server. The launcher can also host one in-process. |
+| `sa_coop_client.dll` | The in-game client, injected into `gta_sa.exe`. Syncs players, vehicles and traffic, and handles seats and hijacking. |
+| `sa-coop-injector.exe` | Starts `gta_sa.exe` suspended, loads the DLL, then resumes it. On Linux it runs through Proton. |
+
+## Features
+
+- **Character select**: every ped from `data/peds.ide`, plus CJ. CJ's clothes, haircuts, hats, glasses and other accessories come from the stock `shopping.dat` items, chosen per body part.
+- **Native animations**: remote players are real game peds driven by the game's own tasks (go-to-coord at walk, run or sprint; enter car as driver or passenger; leave car). The engine's normal locomotion, door, climb-in and car-jack animations play, with no puppeted anims.
+- **Seats**:
+  - **Tap F** near a vehicle: the server gives you the driver seat if it's free, otherwise the first free passenger seat.
+  - **Hold F** (about 0.45 s): hijack the driver seat. The driver (a player or a traffic NPC) is dragged out with the native jack animation. A hijacked player gets an "X hijacked your ride!" message.
+  - The game's built-in F behaviour is suppressed on foot, so the server is the only authority on who sits where.
+- **Server-run traffic**: the server loads the game's road graph (`data/Paths/NODES*.DAT`, about 30k nodes) and drives traffic along real lanes. It brakes for cars and players ahead and slows for corners. Every client sees the same cars. Local traffic, local peds and police are turned off on clients.
+- **Vehicle sync**: the driver's client is authoritative. Other clients steer the car toward the extrapolated state using velocity and yaw rate, so suspension, wheels and collisions stay physical.
+- **LAN browser**: UDP broadcast discovery on ports 7777–7786, plus manual `ip:port` entry.
+- **Master server**: a server started with *Master* ticked can host the **co-op side-mission campaign** (off by default; start the server with `--missions` to turn it on). It tracks mission state and objectives for everyone, and saves progress to `campaign.json`. It also accepts registrations from other servers on UDP 7790, and the launcher can query it for a server list.
+- **Co-op missions** are defined in `missions.json`, which is written to the server's data folder on first run. Step types: `Reach` (any or all players), `AllInVehicle`, `AllInSameVehicle`, `Survive`, `EnterVehicle` and `DeliverVehicle`. Optional time limit.
+  Missions can list `vehicles` (key, model, pos, heading, colors). The server spawns each one for every player when the mission starts, and they are normal synced cars: seats and hold-F hijacking work. Destroying one fails the mission, and empty ones are removed afterwards. Example (built-in "Grove Street Delivery"):
+  ```json
+  "vehicles": [{ "key": "greenwood", "model": 492, "pos": [2505.0, -1680.0, 13.3], "heading": 90.0, "colors": [59, 59] }],
+  "steps": [
+    { "text": "Get in the Greenwood.", "goal": { "type": "EnterVehicle", "vehicle": "greenwood", "all": true } },
+    { "text": "Deliver it to Unity Station.", "goal": { "type": "DeliverVehicle", "vehicle": "greenwood", "pos": [1760, -1900, 13.5], "radius": 15 } }
+  ]
+  ``` Walk into a mission marker (blip plus sphere) to start one for the whole server.
+
+## Requirements
+
+1. **gta_sa.exe 1.0 US.** The Steam copy is "v3.0" (`gta-sa.exe`, 5,971,456 bytes), which has a different memory layout. Like SA-MP and MTA, this mod targets 1.0 US. Run a San Andreas downgrader so the game folder contains a **`gta_sa.exe` of 14,383,616 bytes**. The launcher's Settings tab shows which version it detects, and the DLL refuses to patch any other version.
+2. Build tools (Linux):
+   ```bash
+   sudo apt install build-essential gcc-mingw-w64-i686
+   curl https://sh.rustup.rs -sSf | sh     # if Rust isn't installed
+   ```
+
+## One-step install (Linux + Steam)
+
+```bash
+./install.sh
+```
+
+The script installs the compiler, mingw and Rust; finds the Steam copy; downgrades
+"NewSteam R2" (global or German) to v1.0 US; builds the mod; and installs it.
+The patch archive's SHA-256 is pinned and every output file is MD5-checked before
+anything is replaced. Originals go to `<game>/backups/`, and Steam's *Verify integrity of game files*
+puts everything back. To set up another PC, copy this folder over and run the same command.
+
+## Build and run
+
+```bash
+./build.sh
+./dist/sa-coop
+```
+
+In the launcher:
+
+1. **Settings**: check the game folder and Proton version (your Steam install is detected automatically), then click *Install mod files*.
+2. **Character**: pick CJ (and clothes) or any ped.
+3. **Host**: start a server (*Master* ticked lets other servers register with it), then click *Join my server*.
+   Or **Play**: scan the LAN, double-click a server.
+4. In game, start a **New Game** or load a save made *after* downgrading. Saves from the Steam version crash 1.0. That's a downgrade limitation, not the mod: the save points into the Steam `main.scm`. Sync begins once you're in the world.
+
+Dedicated server:
+
+```bash
+./dist/sa-coop-server --name "My Server" --port 7777 \
+    --game-dir "~/.steam/steam/steamapps/common/Grand Theft Auto San Andreas"
+# --free-roam                 not a master
+# --missions                  run the co-op side missions (master only)
+# --register-with HOST[:7790] list this server on a master
+```
+
+Open UDP **7777** (and **7790** on a master) in your firewall for LAN or internet play.
+
+## Layout
+
+```
+crates/protocol     wire messages + small reliable-UDP layer (bincode)
+crates/gamedata     peds.ide / vehicles.ide / shopping.dat / NODES*.DAT readers, exe version detection
+crates/server       server loop, seat arbitration, traffic sim, missions, master registry (+ e2e test)
+crates/launcher     egui launcher + Proton launch
+crates/client-hook  in-game DLL: hooks, SCM opcode executor, sync
+crates/injector     process launcher / DLL injector
+```
+
+## Status
+
+**Tested here:**
+- Unit tests for protocol and data parsing, run against the real game files.
+- An end-to-end test with simulated clients over UDP: discovery, join, state relay, tap to enter, deduplicating a parked car that two players found, passenger seats, hijack with ejection, a full car being denied, traffic streaming, and mission start and step progress.
+- The server loads the real road graph.
+- The launcher GUI starts.
+- The DLL and injector compile for `i686-pc-windows-gnu`.
+
+**Not tested in the running game yet.** The DLL relies on well-known 1.0 US addresses, collected in one place in `crates/client-hook/src/game.rs`: the `CGame::Process` call site, `CPad::UpdatePads`, `CRunningScript::ProcessOneCommand`, the pools and struct offsets. It also relies on standard SCM opcodes. If something misbehaves, `sa-coop/client.log` in the game folder is the first place to look.
+
+**Known limits and next steps:**
+- Other players who chose CJ appear to you as a Grove Street gang member (FAM1). Showing a second, fully clothed CJ needs multi-`CPlayerPed` engine patches (SA-MP-level work). Your own CJ shows your clothes.
+- Weapons, aiming, shooting and damage are not synced yet. Remote peds are invulnerable on your machine.
+- There's no in-game chat input yet. Chat and system messages appear as help text.
+- Story missions from `main.scm` still run single-player on each client. The co-op campaign is the server's mission system.
+
+## Super powers
+
+Turn them on in **F7 → Super powers**. They work on foot:
+- **1:** fly. **W/A/S/D** steers toward where the camera looks, **Space** goes up and **Shift** goes down. Press **1** again to land. You don't take fall damage while flying or for a few seconds after.
+- **2:** energy blast at the crosshair. It explodes on what it hits. Charging first makes the explosion bigger (small, grenade, then rocket).
+- **3:** hold to charge. You glow with a golden aura, and holding it while flying makes you fly faster.
+- **4:** dash about 15 m forward.
+- **Sprint:** super speed. **Jump:** super jump.
+
+Other players see your aura and your flight, and your blasts fly and explode on their screens too. Explosions hurt whoever is caught in them.
+
+## Custom skins
+
+Download character models yourself (a `.dff` plus a `.txd` with the same name, e.g. `goku.dff` and `goku.txd`). Put them in `<game folder>/sa-coop/skins/`.
+1. In the launcher, go to **Character → Custom skins → Install skins into the game**. This packs them into `sa-coop/skins.img` and adds one line to `data/gta.dat`. A backup is saved as `gta.dat.sa-coop-backup`.
+2. Restart the game.
+3. Pick the skin in the launcher's Character tab, or in game under **F7 → Player → Custom skins**.
+
+Your brother has to install the **same files** to see your skin. Otherwise he sees your base character. Skins load into the game's special-character slots 6–10, so a story mission that uses those slots can briefly swap a skin.
+
+## In-game mod menu (F7)
+
+Press **F7** in game. The menu shows in the help box at the top left; your character's controls are frozen while it's open.
+- **Arrow Up/Down** move, **Enter / Right** select, **Backspace / Left** go back, **F7** close.
+- **Player:** heal, full armour, +$10,000, god mode, change skin (any base-game ped, or CJ).
+- **Clothes (CJ):** every shop item from `shopping.dat`, grouped by body part, plus "Reset to default". Other players see the change.
+- **Weapons:** melee, pistols, shotguns, SMGs, rifles, heavy, thrown and other, plus "Remove all weapons".
+- **Vehicles:** cars, sports, bikes, vans and trucks, emergency, aircraft, boats, fun. A vehicle spawns in front of you **for everyone**, through the server. Also "Repair my vehicle" and "Flip my vehicle".
+- **Tune my vehicle** (while you're in one): a full mod shop that everyone sees, including players who join later.
+  - Body parts: spoilers, hoods, vents, roofs, side skirts, exhausts, front and rear bumpers, bullbars and lights. Only the parts that fit your car are listed, using the game's `carmods.dat`. Wheel Arch Angels (Alien / X-Flow) and Loco Low Co. parts are included.
+  - Nitro (2x, 5x, 10x). Fire it with the vehicle fire button.
+  - Wheels: all 17 rims.
+  - Stereo (bass boost) and hydraulics.
+  - Paint: primary and secondary colour from all 127 game colours, random colours, and paint jobs on cars that have them.
+  - Performance: engine stage 1-3 (more acceleration and top speed), brakes stage 1-3, bulletproof tyres, and armour (bullet, fire and explosion proof).
+  - "Repair & clean" and "Reset all tuning".
+  Installed parts show as `[x]`; selecting one again removes it. Body parts and wheels only fit normal cars; colours and performance work on any vehicle.
+- **Spawn people:** bodyguards who follow you and carry an AK, gang members, and civilians. Other players see them too, including where they move, their weapon and their shooting. Damage to them is decided on the owner's game.
+- **Wheel colour:** Tuning → Paint & colours → Wheel colour tints the rims of the car you're in (any of the 128 game colours, or stock). It's synced and saved in the garage. The game has no wheel colours of its own, so the mod tints each car's wheels only while that car is drawn.
+- **Garage:** "Save this vehicle" stores the car you're in with its paint, parts and performance upgrades in `sa-coop/garage.json`. Each saved car can be spawned (for everyone, fully tuned) or deleted.
+- **World:** time and weather. These are local only.

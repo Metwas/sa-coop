@@ -1,0 +1,2779 @@
+//! Per-frame world synchronisation (runs on the game thread, before CGame::Process).
+//!
+//! * Local player: sampled at 20 Hz and sent as on-foot / driving / passenger state.
+//! * Remote players: real game peds driven by the game's own go-to / enter-car /
+//!   leave-car tasks, so walk, run, sprint, door, jack and seat animations are all native.
+//! * Vehicles: the driver's client is authoritative; everyone else velocity-steers
+//!   the car towards the extrapolated server state, so physics and wheels stay natural.
+//! * Traffic: spawned and steered from server state only; local traffic is disabled.
+//! * F key: tap = any free seat (driver first), hold = hijack the driver seat.
+
+use crate::game::{self, op, Cmd, Handle};
+use crate::net::Net;
+use protocol::*;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+
+const SEND_EVERY: Duration = Duration::from_millis(50);
+const HOLD_TO_HIJACK: Duration = Duration::from_millis(450);
+const ENTER_RANGE: f32 = 7.0;
+const SPAWN_RADIUS: f32 = 220.0;
+const DESPAWN_RADIUS: f32 = 270.0;
+const TRAFFIC_STALE: Duration = Duration::from_secs(6);
+const PED_SPAWN_RADIUS: f32 = 110.0;
+/// most server pedestrians we create locally, and ped-pool headroom we always keep
+const MAX_LOCAL_PEDS: usize = 30;
+const PED_POOL_RESERVE: i32 = 35;
+const PED_DESPAWN_RADIUS: f32 = 150.0;
+/// Remote CJ players can't be a second CPlayerPed without deep engine patches,
+/// so others see them as a Grove Street Families member.
+const CJ_STAND_IN: u16 = 105;
+const VK_F: i32 = 0x46;
+const VK_RETURN: i32 = 0x0D;
+const MISSION_START_RADIUS: f32 = 3.0;
+
+struct RemotePlayer {
+    /// last position from the once-a-second all-players update (map blip when far)
+    far_pos: Option<Vec3>,
+    /// coordinate blip while their ped isn't streamed in: (blip, where, when)
+    far_blip: Option<(Handle, Vec3, Instant)>,
+    name: String,
+    appearance: Appearance,
+    ped: Option<Handle>,
+    blip: Option<Handle>,
+    state: OnFootState,
+    has_state: bool,
+    state_time: Instant,
+    task_target: Vec3,
+    task_mode: i32,
+    task_time: Instant,
+    crouched: bool,
+    seat: Option<(VehicleId, Seat)>,
+    seat_task: Option<Instant>,
+    leave_task: Option<Instant>,
+    /// weapon currently given to the stand-in
+    weapon: u8,
+    combat_time: Instant,
+    combo: u8,
+    was_firing: bool,
+    /// spawned as the generic stand-in although they're CJ (upgrade later)
+    generic_cj: bool,
+}
+
+struct NetVehicle {
+    model: u16,
+    colors: [u8; 2],
+    traffic: bool,
+    handle: Option<Handle>,
+    npc: Option<Handle>,
+    target: VehicleState,
+    target_time: Instant,
+    new_rotation: bool,
+    /// traffic only
+    heading: f32,
+    speed: f32,
+    driver_model: u16,
+    driver: Option<Occupant>,
+    passengers: Vec<Option<Occupant>>,
+    /// last native-AI order (traffic): when, and the target point
+    ai_time: Instant,
+    ai_target: Vec3,
+    waypoints: Vec<Vec3>,
+    tuning: protocol::Tuning,
+    /// what's actually on the local car (None = nothing applied yet)
+    applied: Option<(Handle, protocol::Tuning, [u8; 2])>,
+    /// we created the local car; false = it already existed in our world (a
+    /// parked car, or a story mission's car) and must never be deleted by us
+    spawned_by_us: bool,
+}
+
+/// A server pedestrian and our local copy of it.
+struct NetPedLocal {
+    state: NetPed,
+    time: Instant,
+    handle: Option<Handle>,
+    task_time: Instant,
+    task_target: Vec3,
+    reported: bool,
+}
+
+struct LocalCar {
+    handle: Handle,
+    model: u16,
+    pos: Vec3,
+}
+
+/// A car saved in the garage (sa-coop/garage.json).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+struct SavedVehicle {
+    name: String,
+    model: u16,
+    colors: [u8; 2],
+    tuning: protocol::Tuning,
+}
+
+/// Our copy of a ped another player owns (their bodyguard etc.).
+struct OwnedLocal {
+    state: protocol::OwnedPed,
+    time: Instant,
+    handle: Option<Handle>,
+    task_time: Instant,
+    task_target: Vec3,
+    weapon: u8,
+    shooting: bool,
+}
+
+pub struct Sync {
+    garage: Vec<SavedVehicle>,
+    garage_page: Option<(bool, usize)>,
+    menu_ped_info: HashMap<Handle, (u16, u16)>,
+    next_owned_id: u16,
+    last_owned_send: Instant,
+    owned: HashMap<(PlayerId, u16), OwnedLocal>,
+    last_desc_check: Instant,
+    last_owned_count: usize,
+    powers: crate::powers::Powers,
+    power_time: Instant,
+    tuning_data: gamedata::TuningData,
+    /// model id -> (name, kind) from vehicles.ide
+    vehicle_models: HashMap<u16, (String, String)>,
+    /// what the tuning page was last built for: (car handle, tuning, colours, paint jobs)
+    tune_page: Option<(Handle, protocol::Tuning, [u8; 2], u8)>,
+    tune_time: Instant,
+    /// (weapon, clip, total) last frame, to spot shots
+    last_ammo: (u8, u32, u32),
+    last_shot: Instant,
+    prev_fire_btn: bool,
+    fire_pressed: Instant,
+    net: Arc<Net>,
+    appearance: Appearance,
+    my_id: Option<PlayerId>,
+    spawn: Option<Vec3>,
+    spawned: bool,
+    deferred: VecDeque<ServerMsg>,
+    players: HashMap<PlayerId, RemotePlayer>,
+    vehicles: HashMap<VehicleId, NetVehicle>,
+    my_seat: Option<(VehicleId, Seat)>,
+    entering: Option<(VehicleId, Seat, Instant, bool)>,
+    /// the granted entry is a hijack (the occupant gets dragged out on purpose)
+    enter_jacking: bool,
+    /// we already warped in after the door animation stalled
+    enter_warped: bool,
+    pending_req: Option<(Instant, Option<LocalCar>)>,
+    auto_register_at: Instant,
+    f_since: Option<Instant>,
+    f_fired: bool,
+    ejected: Option<(Instant, VehicleId)>,
+    markers: Vec<(MissionMarker, Option<Handle>, Option<Handle>)>,
+    markers_dirty: bool,
+    mission: Option<MissionView>,
+    mission_blip: Option<(Handle, Option<Handle>, Vec3)>,
+    last_start_request: Instant,
+    /// true while standing in a marker; a mission starts only on walking *into* one
+    in_marker: bool,
+    last_send: Instant,
+    last_density: Instant,
+    doomed_npcs: Vec<(Handle, Instant)>,
+    was_in_world: bool,
+    stage_logs: u32,
+    menu: crate::menu::Menu,
+    last_purge: Instant,
+    /// local player is CJ, on foot: we can build clothed CJ models this frame
+    can_build_cj: bool,
+    last_status: Instant,
+    net_peds: HashMap<u32, NetPedLocal>,
+    /// peds spawned from the mod menu (kept by the ped purge)
+    menu_peds: Vec<Handle>,
+    /// F/Enter still held since our last enter request: keep the game's own
+    /// enter/exit button swallowed so it doesn't throw us straight back out
+    f_latch: bool,
+}
+
+fn key_down(vk: i32) -> bool {
+    unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+}
+
+fn deg(rad: f32) -> f32 {
+    let d = rad.to_degrees() % 360.0;
+    if d < 0.0 { d + 360.0 } else { d }
+}
+
+fn wrap_angle(a: f32) -> f32 {
+    let mut a = a % std::f32::consts::TAU;
+    if a > std::f32::consts::PI {
+        a -= std::f32::consts::TAU;
+    } else if a < -std::f32::consts::PI {
+        a += std::f32::consts::TAU;
+    }
+    a
+}
+
+fn ped_valid(h: Option<Handle>) -> Option<(Handle, usize)> {
+    let h = h?;
+    game::ped_ptr(h).map(|p| (h, p))
+}
+
+fn veh_valid(h: Option<Handle>) -> Option<(Handle, usize)> {
+    let h = h?;
+    game::vehicle_ptr(h).map(|p| (h, p))
+}
+
+fn is_state_msg(m: &ServerMsg) -> bool {
+    matches!(m, ServerMsg::PlayerOnFoot { .. } | ServerMsg::Vehicles(_) | ServerMsg::Traffic(_) | ServerMsg::Mission(_) | ServerMsg::Info(_) | ServerMsg::Pong { .. })
+}
+
+impl Sync {
+    pub fn new(net: Arc<Net>, appearance: Appearance, game_dir: std::path::PathBuf) -> Sync {
+        let past = Instant::now() - Duration::from_secs(60);
+        let install = gamedata::GameInstall::new(game_dir);
+        let peds: Vec<(u16, String)> = install
+            .peds()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| !p.name.to_ascii_lowercase().starts_with("special"))
+            .map(|p| (p.id, p.name))
+            .collect();
+        let clothes: Vec<(u8, String, String, String)> =
+            install.clothes().unwrap_or_default().into_iter().map(|c| (c.body_part, c.nametag, c.texture, c.model)).collect();
+        let tuning_data = install.tuning().unwrap_or_default();
+        let skins = gamedata::skins::installed(&install.root);
+        let skin_names: Vec<String> = skins.iter().map(|(n, _)| n.clone()).collect();
+        crate::log!("custom skins: {:?}", skin_names);
+        let _ = SKINS.set(skins);
+        let vehicle_models: HashMap<u16, (String, String)> =
+            install.vehicles().unwrap_or_default().into_iter().map(|v| (v.id, (v.name.to_ascii_lowercase(), v.kind.to_ascii_lowercase()))).collect();
+        crate::log!("mod menu: {} skins, {} clothing items, {} tuning parts (F7)", peds.len(), clothes.len(), tuning_data.parts.len());
+        Sync {
+            net,
+            appearance,
+            my_id: None,
+            spawn: None,
+            spawned: false,
+            deferred: VecDeque::new(),
+            players: HashMap::new(),
+            vehicles: HashMap::new(),
+            my_seat: None,
+            entering: None,
+            enter_jacking: false,
+            enter_warped: false,
+            pending_req: None,
+            auto_register_at: past,
+            f_since: None,
+            f_fired: false,
+            ejected: None,
+            markers: vec![],
+            markers_dirty: false,
+            mission: None,
+            mission_blip: None,
+            last_start_request: past,
+            in_marker: true, // assume inside until seen outside (spawn may be on a marker)
+            last_send: past,
+            last_density: past,
+            doomed_npcs: vec![],
+            was_in_world: false,
+            stage_logs: 0,
+            menu: crate::menu::Menu::new(&peds, &clothes, &skin_names),
+            powers: crate::powers::Powers::new(),
+            garage: load_garage(),
+            garage_page: None,
+            menu_ped_info: HashMap::new(),
+            next_owned_id: 1,
+            last_owned_send: past,
+            owned: HashMap::new(),
+            last_desc_check: past,
+            last_owned_count: 0,
+            power_time: Instant::now(),
+            last_purge: past,
+            can_build_cj: false,
+            last_status: past,
+            net_peds: HashMap::new(),
+            menu_peds: vec![],
+            f_latch: false,
+            tuning_data,
+            vehicle_models,
+            tune_page: None,
+            tune_time: Instant::now(),
+            last_ammo: (0, 0, 0),
+            last_shot: past,
+            prev_fire_btn: false,
+            fire_pressed: past,
+        }
+    }
+
+    /// Called once per game frame.
+    pub fn frame(&mut self) {
+        let in_world = game::player_ped().is_some() && !game::game_paused();
+        if in_world != self.was_in_world {
+            crate::log!("in_world -> {in_world} (ped {:?}, paused {})", game::player_ped(), game::game_paused());
+            self.was_in_world = in_world;
+        }
+        let incoming = self.net.drain();
+        if !in_world {
+            crate::MENU_OPEN.store(false, Ordering::Relaxed);
+            // Keep reliable events for later; drop stale high-rate state.
+            self.deferred.extend(incoming.into_iter().filter(|m| !is_state_msg(m)));
+            crate::SWALLOW_ENTER.store(false, Ordering::Relaxed);
+            return;
+        }
+        let msgs: Vec<ServerMsg> = self.deferred.drain(..).chain(incoming).collect();
+        for m in msgs {
+            if self.stage_logs < 3 {
+                crate::log!("  msg: {}", format!("{m:?}").chars().take(80).collect::<String>());
+            }
+            self.handle(m);
+        }
+        if self.my_id.is_none() {
+            return;
+        }
+        let trace = self.stage_logs < 3;
+        self.stage_logs += 1;
+        macro_rules! stage { ($s:expr) => { if trace { crate::log!("  stage: {}", $s); } } }
+        if self.last_status.elapsed() > Duration::from_millis(900) {
+            self.last_status = Instant::now();
+            let mut names: Vec<String> = self.players.values().map(|p| p.name.clone()).collect();
+            names.sort();
+            let mut st = self.net.status.lock().unwrap();
+            names.insert(0, format!("{} (you)", st.name));
+            st.players = names;
+            st.mission = self.mission.as_ref().map(|m| format!("{} - step {}/{}: {}", m.title, m.step, m.steps, m.objective));
+        }
+        let Some(me_ptr) = game::player_ped() else { return };
+        stage!("player_char");
+        let pchar = game::player_char();
+        stage!(format!("pchar={pchar}"));
+
+        if !self.spawned {
+            stage!("first_spawn");
+            self.first_spawn(pchar);
+        }
+        stage!("density");
+        if self.last_density.elapsed() > Duration::from_secs(2) {
+            self.last_density = Instant::now();
+            game::ensure_streaming_memory();
+            Cmd::new(op::SET_CAR_DENSITY_MULTIPLIER).f(0.0).run();
+            // Pedestrians come from the server too.
+            Cmd::new(op::SET_PED_DENSITY_MULTIPLIER).f(0.0).run();
+            Cmd::new(op::SET_MAX_WANTED_LEVEL).i(0).run();
+        }
+
+        let in_car = Cmd::new(op::IS_CHAR_IN_ANY_CAR).i(pchar).run().cond;
+        let car = if in_car { Some(Cmd::new(op::STORE_CAR_CHAR_IS_IN_NO_SAVE).i(pchar).out(0).run().handle(0)) } else { None };
+        if self.f_latch && !key_down(VK_F) && !key_down(VK_RETURN) {
+            self.f_latch = false;
+        }
+        // Only block the game's own enter/exit button when it would grab a car
+        // (shop menus, the phone etc. use the same key to leave).
+        let car_near = !in_car && vehicle_within(unsafe { game::position(me_ptr) }, 8.0);
+        crate::SWALLOW_ENTER.store(car_near || self.f_latch, Ordering::Relaxed);
+
+        stage!(format!("in_car={in_car} car={car:?}"));
+        self.can_build_cj = !in_car && unsafe { game::model(me_ptr) } == 0 && !self.menu.open;
+        self.update_menu(pchar, me_ptr, car);
+        self.update_local(pchar, me_ptr, car);
+        {
+            let dt = self.power_time.elapsed().as_secs_f32().min(0.1);
+            self.power_time = Instant::now();
+            let t = self.powers.tick(pchar, me_ptr, in_car, self.menu.open, self.menu.god, dt);
+            if let Some((from, to, charge)) = t.blast {
+                self.net.send(ClientMsg::PowerBlast { from, to, charge }, true);
+            }
+            if let Some(n) = t.notify {
+                game::help_quick(n);
+            }
+            self.powers.update_blasts(dt);
+        }
+        stage!("local done");
+        if !in_car && !self.menu.open {
+            self.update_f_key(me_ptr);
+        } else if self.menu.open {
+            self.f_since = None;
+        }
+        let my_pos = unsafe { game::position(me_ptr) };
+        self.check_outfit(me_ptr);
+        self.send_owned_peds();
+        self.update_owned_peds(my_pos);
+        self.update_remote_players(my_pos);
+        stage!("remote players done");
+        self.purge_ambient_traffic(my_pos, car);
+        self.update_net_peds(my_pos);
+        self.update_vehicles(my_pos, car);
+        stage!("vehicles done");
+        // wheel colours for the render hook
+        crate::wheels::set_tints(
+            self.vehicles
+                .values()
+                .filter_map(|v| {
+                    let c = v.tuning.wheel_colour?;
+                    let (_, ptr) = veh_valid(v.handle)?;
+                    Some((ptr, crate::wheels::palette(c)))
+                })
+                .collect(),
+        );
+        self.update_missions(my_pos);
+        stage!("missions done");
+        self.doomed_npcs.retain(|(h, t)| {
+            if t.elapsed() > Duration::from_secs(8) {
+                if ped_valid(Some(*h)).is_some() {
+                    Cmd::new(op::DELETE_CHAR).i(*h).run();
+                }
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    // ----------------------------------------------------------- pedestrians
+
+    /// Mirror the server's pedestrians; remove the game's own random ones.
+    fn update_net_peds(&mut self, my_pos: Vec3) {
+        let mut spawned = 0;
+        let mut local_count = self.net_peds.values().filter(|p| p.handle.is_some()).count();
+        let mut gone = vec![];
+        for (id, p) in self.net_peds.iter_mut() {
+            if p.time.elapsed() > Duration::from_secs(4) {
+                gone.push(*id);
+                continue;
+            }
+            let dist = p.state.pos.distance(my_pos);
+            let Some((h, ptr)) = ped_valid(p.handle) else {
+                p.handle = None;
+                if !p.state.dead && dist < PED_SPAWN_RADIUS && spawned < 2 && local_count < MAX_LOCAL_PEDS && game::ped_slots_free() > PED_POOL_RESERVE {
+                    if !game::request_model(p.state.model) {
+                        continue; // streaming in; spawn on a later frame
+                    }
+                    spawned += 1;
+                    local_count += 1;
+                    let s = p.state;
+                    let h = Cmd::new(op::CREATE_CHAR).i(game::PEDTYPE_CIVMALE).i(s.model as i32).f(s.pos.x).f(s.pos.y).f(s.pos.z).out(0).run().handle(0);
+                    game::release_model(s.model);
+                    if ped_valid(Some(h)).is_some() {
+                        Cmd::new(op::SET_CHAR_HEADING).i(h).f(deg(s.heading)).run();
+                        p.handle = Some(h);
+                        p.task_time = Instant::now() - Duration::from_secs(10);
+                    }
+                }
+                continue;
+            };
+            let local = unsafe { game::position(ptr) };
+            if dist > PED_DESPAWN_RADIUS && local.distance(my_pos) > PED_DESPAWN_RADIUS {
+                delete_net_ped(p);
+                continue;
+            }
+            let locally_dead = Cmd::new(op::IS_CHAR_DEAD).i(h).run().cond;
+            if locally_dead {
+                if !p.reported && !p.state.dead {
+                    p.reported = true;
+                    p.state.dead = true;
+                    self.net.send(ClientMsg::PedKilled { id: *id }, true);
+                }
+                continue;
+            }
+            if p.state.dead {
+                Cmd::new(op::SET_CHAR_HEALTH).i(h).i(0).run();
+                continue;
+            }
+            // Where the server has them now (extrapolated toward the next point).
+            let s = p.state;
+            let to_next = s.next - s.pos;
+            let len = to_next.length_2d().max(0.01);
+            let adv = (s.speed * p.time.elapsed().as_secs_f32().min(1.0)).min(len);
+            let target = s.pos + to_next * (adv / len);
+            let err = (target - local).length_2d();
+            let unseen = local.distance(my_pos) > 60.0;
+            if err > 20.0 || (err > 6.0 && unseen) {
+                Cmd::new(op::SET_CHAR_COORDINATES).i(h).f(target.x).f(target.y).f(target.z).run();
+                p.task_time = Instant::now() - Duration::from_secs(10);
+            }
+            if s.speed < 0.1 {
+                continue; // pausing
+            }
+            if s.next.distance(p.task_target) > 0.5 || p.task_time.elapsed() > Duration::from_secs(2) {
+                Cmd::new(op::TASK_GO_STRAIGHT_TO_COORD).i(h).f(s.next.x).f(s.next.y).f(s.next.z).i(game::MOVE_WALK).i(20000).run();
+                p.task_time = Instant::now();
+                p.task_target = s.next;
+            }
+        }
+        for id in gone {
+            if let Some(mut p) = self.net_peds.remove(&id) {
+                delete_net_ped(&mut p);
+            }
+        }
+        // Menu peds: forget dead/removed ones, delete ones left far behind.
+        self.menu_peds.retain(|&h| match ped_valid(Some(h)) {
+            Some((_, ptr)) if unsafe { game::position(ptr) }.distance(my_pos) > 200.0 => {
+                Cmd::new(op::DELETE_CHAR).i(h).run();
+                false
+            }
+            Some(_) => true,
+            None => false,
+        });
+        self.purge_random_peds();
+    }
+
+    fn purge_random_peds(&mut self) {
+        // Runs with the car purge's timer (every 300 ms).
+        if self.last_purge.elapsed() > Duration::from_millis(30) {
+            return;
+        }
+        let Some(pool) = (unsafe { game::Pool::peds() }) else { return };
+        let me = game::player_ped().unwrap_or(0);
+        for ptr in unsafe { pool.iter() }.collect::<Vec<_>>() {
+            unsafe {
+                if ptr == me || crate::mem::read::<u8>(ptr + game::PED_CREATED_BY) != 1 {
+                    continue;
+                }
+                let Some(h) = game::ped_handle(ptr) else { continue };
+                if self.menu_peds.contains(&h) || Cmd::new(op::IS_CHAR_IN_ANY_CAR).i(h).run().cond {
+                    continue;
+                }
+                Cmd::new(op::DELETE_CHAR).i(h).run();
+            }
+        }
+    }
+
+    // ------------------------------------------------------- ambient traffic
+
+    /// Traffic comes from the server only: delete the game's own randomly
+    /// generated cars (and their drivers). Parked, mission and our cars stay.
+    fn purge_ambient_traffic(&mut self, my_pos: Vec3, my_car: Option<Handle>) {
+        if self.last_purge.elapsed() < Duration::from_millis(300) {
+            return;
+        }
+        self.last_purge = Instant::now();
+        let Some(pool) = (unsafe { game::Pool::vehicles() }) else { return };
+        let mut keep: Vec<Handle> = self.vehicles.values().filter_map(|v| v.handle).collect();
+        keep.extend(my_car);
+        if let Some((_, Some(l))) = &self.pending_req {
+            keep.push(l.handle);
+        }
+        let mut removed = 0;
+        for ptr in unsafe { pool.iter() }.collect::<Vec<_>>() {
+            unsafe {
+                if crate::mem::read::<u8>(ptr + game::VEH_CREATED_BY) != 1 {
+                    continue;
+                }
+                let Some(h) = game::vehicle_handle(ptr) else { continue };
+                if keep.contains(&h) || game::position(ptr).distance(my_pos) < 5.0 {
+                    continue;
+                }
+                let mut occupants = vec![crate::mem::read::<usize>(ptr + game::VEH_DRIVER)];
+                for i in 0..8 {
+                    occupants.push(crate::mem::read::<usize>(ptr + game::VEH_PASSENGERS + i * 4));
+                }
+                // Never delete a car a real player (local or remote stand-in) sits in.
+                let me = game::player_ped().unwrap_or(0);
+                let stand_ins: Vec<usize> = self.players.values().filter_map(|rp| ped_valid(rp.ped).map(|(_, p)| p)).collect();
+                if occupants.iter().any(|&o| o != 0 && (o == me || stand_ins.contains(&o))) {
+                    continue;
+                }
+                for o in occupants.into_iter().filter(|&o| o != 0) {
+                    if let Some(ph) = game::ped_handle(o) {
+                        Cmd::new(op::DELETE_CHAR).i(ph).run();
+                    }
+                }
+                Cmd::new(op::DELETE_CAR).i(h).run();
+                removed += 1;
+            }
+        }
+        if removed > 0 && self.stage_logs < 50 {
+            self.stage_logs += 1;
+            crate::log!("removed {removed} ambient car(s)");
+        }
+    }
+
+    // ------------------------------------------------------------- mod menu
+
+    fn update_menu(&mut self, pchar: Handle, me: usize, car: Option<Handle>) {
+        self.refresh_tuning_page(car);
+        if self.menu.open {
+            let key = (car.is_some(), self.garage.len());
+            if self.garage_page != Some(key) {
+                let list: Vec<(String, usize)> = self.garage.iter().map(|g| (g.name.clone(), g.tuning.parts.len())).collect();
+                self.menu.set_page(crate::menu::GARAGE_LABEL, crate::menu::garage_items(&list, car.is_some()));
+                self.garage_page = Some(key);
+            }
+        }
+        let action = self.menu.tick(&key_down);
+        crate::MENU_OPEN.store(self.menu.open, Ordering::Relaxed);
+        if let Some(a) = action {
+            crate::log!("menu: {a:?}");
+            self.run_menu_action(a, pchar, me, car);
+        }
+        if self.menu.open {
+            game::help_box(&self.menu.render());
+        } else if self.menu.needs_clear {
+            self.menu.needs_clear = false;
+            game::clear_help();
+        }
+    }
+
+    fn run_menu_action(&mut self, a: crate::menu::Action, pchar: Handle, me: usize, car: Option<Handle>) {
+        use crate::menu::Action as A;
+        let pos = unsafe { game::position(me) };
+        let fwd = unsafe { game::forward(me) };
+        let heading = unsafe { game::heading(me) };
+        match a {
+            A::Heal => {
+                Cmd::new(op::SET_CHAR_HEALTH).i(pchar).i(100).run();
+                self.menu.notify("Healed");
+            }
+            A::Armour => {
+                Cmd::new(op::ADD_ARMOUR_TO_CHAR).i(pchar).i(100).run();
+                self.menu.notify("Armour added");
+            }
+            A::Money(n) => {
+                Cmd::new(op::ADD_SCORE).i(0).i(n).run();
+                self.menu.notify(format!("+${n}"));
+            }
+            A::GodMode(on) => {
+                Cmd::new(op::SET_CHAR_PROOFS).i(pchar).b(on).b(on).b(on).b(on).b(on).run();
+                self.menu.notify(if on { "God mode on" } else { "God mode off" });
+            }
+            A::Skin(id) => {
+                if car.is_some() {
+                    self.menu.notify("Get out of the vehicle first");
+                    return;
+                }
+                self.appearance.skin = id;
+                self.appearance.custom = None;
+                apply_local_appearance(&self.appearance);
+                { *self.net.current_appearance.lock().unwrap() = Some(self.appearance.clone()); self.net.send(ClientMsg::SetAppearance(self.appearance.clone()), true); }
+                self.menu.notify("Skin changed");
+            }
+            A::Cloth { body_part, texture, model } => {
+                if car.is_some() {
+                    self.menu.notify("Get out of the vehicle first");
+                    return;
+                }
+                self.appearance.skin = CJ_SKIN;
+                self.appearance.custom = None;
+                self.appearance.clothes.retain(|c| c.body_part != body_part);
+                self.appearance.clothes.push(ClothingItem { body_part, texture, model });
+                apply_local_appearance(&self.appearance);
+                { *self.net.current_appearance.lock().unwrap() = Some(self.appearance.clone()); self.net.send(ClientMsg::SetAppearance(self.appearance.clone()), true); }
+                self.menu.notify("Clothes changed");
+            }
+            A::ClothesReset => {
+                if car.is_some() {
+                    self.menu.notify("Get out of the vehicle first");
+                    return;
+                }
+                self.appearance.skin = CJ_SKIN;
+                self.appearance.custom = None;
+                self.appearance.clothes = [(0, "vest", "vest"), (1, "player_face", "head"), (2, "jeansdenim", "jeans"), (3, "sneakerbincblk", "sneaker")]
+                    .iter()
+                    .map(|(p, t, m)| ClothingItem { body_part: *p, texture: t.to_string(), model: m.to_string() })
+                    .collect();
+                apply_local_appearance(&self.appearance);
+                { *self.net.current_appearance.lock().unwrap() = Some(self.appearance.clone()); self.net.send(ClientMsg::SetAppearance(self.appearance.clone()), true); }
+                self.menu.notify("Default clothes");
+            }
+            A::Weapon { ty, model } => {
+                game::load_model(model);
+                if ty == 39 {
+                    game::load_model(364); // detonator
+                }
+                let ammo = if ty <= 15 { 1 } else { 500 };
+                Cmd::new(op::GIVE_WEAPON_TO_CHAR).i(pchar).i(ty as i32).i(ammo).run();
+                self.menu.notify("Weapon given");
+            }
+            A::RemoveWeapons => {
+                Cmd::new(op::REMOVE_ALL_CHAR_WEAPONS).i(pchar).run();
+                self.menu.notify("Weapons removed");
+            }
+            A::Vehicle(model) => {
+                // In front of us, a bit further when already in a vehicle; facing across our path.
+                let dist = if car.is_some() { 9.0 } else { 5.0 };
+                let at = pos + Vec3::new(fwd.x, fwd.y, 0.0) * dist + Vec3::new(0.0, 0.0, 0.5);
+                self.net.send(ClientMsg::SpawnVehicle { model, pos: at, heading: heading + std::f32::consts::FRAC_PI_2, colors: None, tuning: None }, true);
+                self.menu.notify("Spawned: tap F");
+            }
+            A::Repair => match car {
+                Some(h) => {
+                    Cmd::new(op::FIX_CAR).i(h).run();
+                    Cmd::new(op::SET_CAR_HEALTH).i(h).i(1000).run();
+                    if let Some(p) = game::vehicle_ptr(h) {
+                        unsafe { crate::mem::write::<f32>(p + game::VEH_DIRT, 0.0) };
+                    }
+                    self.menu.notify("Vehicle repaired");
+                }
+                None => self.menu.notify("You're not in a vehicle"),
+            },
+            A::Flip => match car.and_then(|h| game::vehicle_ptr(h).map(|p| (h, p))) {
+                Some((h, ptr)) => {
+                    let p = unsafe { game::position(ptr) };
+                    let hd = unsafe { game::heading(ptr) };
+                    Cmd::new(op::SET_CAR_COORDINATES).i(h).f(p.x).f(p.y).f(p.z + 1.0).run();
+                    Cmd::new(op::SET_CAR_HEADING).i(h).f(deg(hd)).run();
+                    self.menu.notify("Flipped");
+                }
+                None => self.menu.notify("You're not in a vehicle"),
+            },
+            A::Noop => {}
+            A::GarageSave => {
+                let Some(h) = car else { return };
+                let Some(ptr) = game::vehicle_ptr(h) else { return };
+                let model = unsafe { crate::mem::read::<u16>(ptr + game::ENT_MODEL) };
+                let (tuning, colors) = match self.vehicle_id_by_handle(h).and_then(|id| self.vehicles.get(&id)) {
+                    Some(v) => (v.tuning.clone(), v.colors),
+                    None => (Default::default(), unsafe { [crate::mem::read(ptr + game::VEH_COLOR1), crate::mem::read(ptr + game::VEH_COLOR2)] }),
+                };
+                let (name, _) = self.model_info(model);
+                let n = self.garage.iter().filter(|g| g.model == model).count() + 1;
+                let label = if n > 1 { format!("{name} {n}") } else { name };
+                self.garage.push(SavedVehicle { name: label.clone(), model, colors, tuning });
+                save_garage(&self.garage);
+                self.garage_page = None;
+                self.menu.notify(format!("Saved {label}"));
+            }
+            A::GarageSpawn(i) => {
+                let Some(g) = self.garage.get(i).cloned() else { return };
+                let dist = if car.is_some() { 9.0 } else { 5.0 };
+                let at = pos + Vec3::new(fwd.x, fwd.y, 0.0) * dist + Vec3::new(0.0, 0.0, 0.5);
+                self.net.send(
+                    ClientMsg::SpawnVehicle { model: g.model, pos: at, heading: heading + std::f32::consts::FRAC_PI_2, colors: Some(g.colors), tuning: Some(g.tuning) },
+                    true,
+                );
+                self.menu.notify("Spawned: tap F");
+            }
+            A::GarageDelete(i) => {
+                if i < self.garage.len() {
+                    let g = self.garage.remove(i);
+                    save_garage(&self.garage);
+                    self.garage_page = None;
+                    self.menu.notify(format!("Deleted {}", g.name));
+                }
+            }
+            A::Powers(on) => {
+                self.powers.set_enabled(on);
+                self.menu.notify(if on { "Powers ON: keys 1-4" } else { "Super powers off" });
+            }
+            A::CustomSkin(name) => {
+                if car.is_some() {
+                    self.menu.notify("Get out of the vehicle first");
+                    return;
+                }
+                if custom_model(&name).is_none() {
+                    self.menu.notify("Couldn't load that skin");
+                    return;
+                }
+                self.appearance.custom = Some(name);
+                apply_local_appearance(&self.appearance);
+                { *self.net.current_appearance.lock().unwrap() = Some(self.appearance.clone()); self.net.send(ClientMsg::SetAppearance(self.appearance.clone()), true); }
+                self.menu.notify("Custom skin on");
+            }
+            A::Part(_) | A::RemoveCategory(_) | A::Paintjob(_) | A::Colour { .. } | A::WheelColour(_) | A::RandomColours | A::Engine(_) | A::Brakes(_) | A::BulletproofTyres(_) | A::CarArmour(_) | A::TuneReset => {
+                self.tune_action(a, car);
+            }
+            A::Ped { model, bodyguard } => {
+                if game::ped_slots_free() < PED_POOL_RESERVE {
+                    self.menu.notify("Too many people around - try later");
+                    return;
+                }
+                game::load_model(model);
+                let side = Vec3::new(fwd.y, -fwd.x, 0.0);
+                let at = pos + Vec3::new(fwd.x, fwd.y, 0.0) * 3.0 + side * 1.5;
+                // Grove (gang2) for bodyguards so they're friendly; civilians otherwise.
+                let ped_type = if bodyguard { 8 } else { game::PEDTYPE_CIVMALE };
+                let h = Cmd::new(op::CREATE_CHAR).i(ped_type).i(model as i32).f(at.x).f(at.y).f(at.z).out(0).run().handle(0);
+                if ped_valid(Some(h)).is_none() {
+                    self.menu.notify("Couldn't spawn that ped");
+                    return;
+                }
+                if bodyguard {
+                    game::load_model(355);
+                    Cmd::new(op::GIVE_WEAPON_TO_CHAR).i(h).i(30).i(500).run();
+                    let group = Cmd::new(op::GET_PLAYER_GROUP).i(0).out(0).run().handle(0);
+                    Cmd::new(op::SET_GROUP_MEMBER).i(group).i(h).run();
+                }
+                self.menu_peds.push(h);
+                self.menu_ped_info.insert(h, (self.next_owned_id, model));
+                self.next_owned_id = self.next_owned_id.wrapping_add(1).max(1);
+                self.menu.notify(if bodyguard { "Bodyguard joined" } else { "Ped spawned" });
+            }
+            A::Time(h) => {
+                Cmd::new(op::SET_TIME_OF_DAY).i(h as i32).i(0).run();
+                self.menu.notify("Time set");
+            }
+            A::Weather(w) => {
+                Cmd::new(op::FORCE_WEATHER_NOW).i(w as i32).run();
+                self.menu.notify("Weather set");
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- messages
+
+    fn handle(&mut self, m: ServerMsg) {
+        match m {
+            ServerMsg::Welcome { your_id, server_name, master, spawn } => {
+                crate::log!("welcome: id {your_id} on '{server_name}' (master: {master})");
+                let reconnect = self.my_id.is_some();
+                self.my_id = Some(your_id);
+                self.spawn = Some(spawn);
+                if reconnect {
+                    // Fresh session: drop everything from the old one, but don't move the player.
+                    crate::log!("reconnected: resetting world state");
+                    for rp in self.players.values_mut() {
+                        destroy_remote_ped(rp);
+                    }
+                    self.players.clear();
+                    let ids: Vec<VehicleId> = self.vehicles.keys().copied().collect();
+                    for id in ids {
+                        self.remove_vehicle(id);
+                    }
+                    for (_, mut p) in self.net_peds.drain() {
+                        delete_net_ped(&mut p);
+                    }
+                    self.my_seat = None;
+                    self.entering = None;
+                    self.pending_req = None;
+                    self.mission = None;
+                    self.clear_markers();
+                    { *self.net.current_appearance.lock().unwrap() = Some(self.appearance.clone()); self.net.send(ClientMsg::SetAppearance(self.appearance.clone()), true); }
+                } else {
+                    self.spawned = false;
+                }
+                game::help_message(&format!("Connected to {server_name}. Tap F: get in. Hold F: hijack the driver."));
+            }
+            ServerMsg::Rejected { reason } => {
+                crate::log!("rejected: {reason}");
+                game::help_message(&format!("SA Co-op: {reason}"));
+            }
+            ServerMsg::PlayerJoined { id, name, appearance } => {
+                let now = Instant::now();
+                self.players.insert(
+                    id,
+                    RemotePlayer {
+                        far_pos: None,
+                        far_blip: None,
+                        weapon: 0,
+                        combat_time: Instant::now(),
+                        combo: 0,
+                        was_firing: false,
+                        generic_cj: false,
+                        name,
+                        appearance,
+                        ped: None,
+                        blip: None,
+                        state: OnFootState::default(),
+                        has_state: false,
+                        state_time: now,
+                        task_target: Vec3::ZERO,
+                        task_mode: 0,
+                        task_time: now,
+                        crouched: false,
+                        seat: None,
+                        seat_task: None,
+                        leave_task: None,
+                    },
+                );
+            }
+            ServerMsg::PlayerLeft { id } => {
+                if let Some(mut rp) = self.players.remove(&id) {
+                    destroy_remote_ped(&mut rp);
+                }
+                for ((o, _), e) in self.owned.iter_mut() {
+                    if *o == id {
+                        e.time = Instant::now() - Duration::from_secs(60);
+                    }
+                }
+            }
+            ServerMsg::PlayerAppearance { id, appearance } => {
+                if let Some(rp) = self.players.get_mut(&id) {
+                    rp.appearance = appearance;
+                    destroy_remote_ped(rp); // respawned next frame with the new model
+                }
+            }
+            ServerMsg::PlayerOnFoot { id, state } => {
+                if let Some(rp) = self.players.get_mut(&id) {
+                    rp.state = state;
+                    rp.has_state = true;
+                    rp.state_time = Instant::now();
+                }
+            }
+            ServerMsg::Vehicles(states) => {
+                let my_vehicle = self.my_driven_vehicle();
+                for s in states {
+                    if Some(s.id) == my_vehicle {
+                        continue;
+                    }
+                    if let Some(v) = self.vehicles.get_mut(&s.id) {
+                        v.target = s;
+                        v.target_time = Instant::now();
+                        v.new_rotation = true;
+                    }
+                }
+            }
+            ServerMsg::VehicleSpawned(info) => self.on_vehicle_info(info),
+            ServerMsg::OwnedPeds { owner, peds } => {
+                let now = Instant::now();
+                for p in &peds {
+                    let e = self.owned.entry((owner, p.id)).or_insert_with(|| OwnedLocal {
+                        state: *p,
+                        time: now,
+                        handle: None,
+                        task_time: now - Duration::from_secs(10),
+                        task_target: Vec3::ZERO,
+                        weapon: 0,
+                        shooting: false,
+                    });
+                    e.state = *p;
+                    e.time = now;
+                }
+                // ones the owner no longer lists are gone
+                for ((o, id), e) in self.owned.iter_mut() {
+                    if *o == owner && !peds.iter().any(|p| p.id == *id) {
+                        e.time = now - Duration::from_secs(60);
+                    }
+                }
+            }
+            ServerMsg::PowerBlast { id: _, from, to, charge } => {
+                self.powers.remote_blast(from, to, charge);
+            }
+            ServerMsg::PlayerPositions(list) => {
+                for (id, pos) in list {
+                    if let Some(rp) = self.players.get_mut(&id) {
+                        rp.far_pos = Some(pos);
+                    }
+                }
+            }
+            ServerMsg::VehicleTuned { id, colors, tuning } => {
+                if let Some(v) = self.vehicles.get_mut(&id) {
+                    v.colors = colors;
+                    v.tuning = tuning;
+                }
+            }
+            ServerMsg::VehicleRemoved { id } => self.remove_vehicle(id),
+            ServerMsg::Occupancy { vehicle, driver, passengers } => self.on_occupancy(vehicle, driver, passengers),
+            ServerMsg::EnterGranted { vehicle, seat, jacking } => {
+                crate::log!("enter granted: vehicle {vehicle} {seat:?} jacking {jacking:?}");
+                if let Some((_, Some(local))) = self.pending_req.take() {
+                    self.adopt_local_car(vehicle, local);
+                }
+                self.pending_req = None;
+                self.my_seat = Some((vehicle, seat));
+                self.entering = Some((vehicle, seat, Instant::now(), false));
+                self.enter_jacking = jacking.is_some();
+                self.enter_warped = false;
+            }
+            ServerMsg::EnterDenied { reason } => {
+                self.pending_req = None;
+                game::help_message(&reason);
+            }
+            ServerMsg::Ejected { vehicle, by } => {
+                let who = self.players.get(&by).map(|p| p.name.clone()).unwrap_or_else(|| "Someone".into());
+                game::help_message(&format!("{who} hijacked your ride!"));
+                self.my_seat = None;
+                self.ejected = Some((Instant::now(), vehicle));
+            }
+            ServerMsg::Traffic(cars) => {
+                let now = Instant::now();
+                for c in cars {
+                    let v = self.vehicles.entry(c.id).or_insert_with(|| NetVehicle {
+                        model: c.model,
+                        colors: c.colors,
+                        traffic: true,
+                        handle: None,
+                        npc: None,
+                        target: VehicleState { id: c.id, pos: c.pos, health: 1000.0, ..Default::default() },
+                        target_time: now,
+                        new_rotation: false,
+                        heading: c.heading,
+                        speed: c.speed,
+                        driver_model: c.driver_model,
+                        driver: Some(Occupant::Npc),
+                        passengers: vec![],
+                        ai_time: now - Duration::from_secs(10),
+                        ai_target: Vec3::ZERO,
+                waypoints: vec![],
+                tuning: Default::default(),
+                applied: None,
+                spawned_by_us: false,
+                    });
+                    if v.traffic {
+                        v.target.pos = c.pos;
+                        v.heading = c.heading;
+                        v.speed = c.speed;
+                        v.target_time = now;
+                        v.waypoints = c.waypoints;
+                    }
+                }
+            }
+            ServerMsg::Peds(list) => {
+                let now = Instant::now();
+                for p in list {
+                    let e = self.net_peds.entry(p.id).or_insert_with(|| NetPedLocal {
+                        state: p,
+                        time: now,
+                        handle: None,
+                        task_time: now - Duration::from_secs(10),
+                        task_target: Vec3::ZERO,
+                        reported: false,
+                    });
+                    let was_dead = e.state.dead;
+                    e.state = p;
+                    e.state.dead |= was_dead;
+                    e.time = now;
+                }
+            }
+            ServerMsg::PedsRemoved(ids) => {
+                for id in ids {
+                    if let Some(mut p) = self.net_peds.remove(&id) {
+                        delete_net_ped(&mut p);
+                    }
+                }
+            }
+            ServerMsg::PedKilled { id } => {
+                if let Some(p) = self.net_peds.get_mut(&id) {
+                    p.state.dead = true;
+                }
+            }
+            ServerMsg::TrafficRemoved(ids) => {
+                for id in ids {
+                    self.remove_vehicle(id);
+                }
+            }
+            ServerMsg::MissionMarkers(list) => {
+                self.clear_markers();
+                self.markers = list.into_iter().map(|m| (m, None, None)).collect();
+                self.markers_dirty = true;
+            }
+            ServerMsg::Mission(view) => self.on_mission_view(view),
+            ServerMsg::MissionPassed { title, reward } => {
+                Cmd::new(op::ADD_SCORE).i(0).i(reward).run();
+                game::help_message(&format!("MISSION PASSED! {title}  +${reward}"));
+            }
+            ServerMsg::MissionFailed { title, reason } => {
+                game::help_message(&format!("MISSION FAILED: {title} ({reason})"));
+            }
+            ServerMsg::Chat { from, text } => {
+                let who = from.and_then(|id| self.players.get(&id).map(|p| p.name.clone()));
+                let line = match who {
+                    Some(n) => format!("{n}: {text}"),
+                    None => text,
+                };
+                crate::log!("[chat] {line}");
+                game::help_message(&line);
+            }
+            ServerMsg::Info(_) | ServerMsg::Pong { .. } => {}
+        }
+    }
+
+    fn on_vehicle_info(&mut self, info: VehicleInfo) {
+        if let Some(v) = self.vehicles.get_mut(&info.id) {
+            let was_traffic = v.traffic;
+            v.traffic = info.traffic;
+            v.driver = info.driver;
+            v.passengers = info.passengers.clone();
+            v.tuning = info.tuning.clone();
+            v.colors = info.colors;
+            if was_traffic && !info.traffic {
+                if let Some((h, ptr)) = veh_valid(v.handle) {
+                    // Stop the NPC's driving AI so the car waits for its new driver.
+                    let p = unsafe { game::position(ptr) };
+                    Cmd::new(op::SET_CAR_CRUISE_SPEED).i(h).f(0.0).run();
+                    Cmd::new(op::CAR_GOTO_COORDINATES).i(h).f(p.x).f(p.y).f(p.z).run();
+                }
+                // A player took the wheel. Let the native jack animation throw the
+                // NPC out if the hijacker is right there, otherwise remove it.
+                if let Some((h, _)) = ped_valid(v.npc.take()) {
+                    let hijacker_near = match info.driver {
+                        Some(Occupant::Player(p)) if Some(p) == self.my_id => true,
+                        Some(Occupant::Player(p)) => self
+                            .players
+                            .get(&p)
+                            .and_then(|rp| ped_valid(rp.ped))
+                            .zip(veh_valid(v.handle))
+                            .is_some_and(|((_, pp), (_, vp))| unsafe { game::position(pp).distance(game::position(vp)) } < 10.0),
+                        _ => false,
+                    };
+                    if hijacker_near {
+                        self.doomed_npcs.push((h, Instant::now()));
+                    } else {
+                        Cmd::new(op::DELETE_CHAR).i(h).run();
+                    }
+                }
+            }
+            return;
+        }
+        let mut handle = None;
+        if let Some((_, Some(local))) = &self.pending_req {
+            if local.model == info.model && local.pos.distance(info.state.pos) < 5.0 {
+                handle = Some(local.handle);
+            }
+        }
+        // Someone registered a parked car that also exists in our world: reuse ours.
+        if handle.is_none() && !info.traffic {
+            handle = find_local_vehicle(info.model, info.state.pos, &self.vehicles);
+        }
+        self.vehicles.insert(
+            info.id,
+            NetVehicle {
+                model: info.model,
+                colors: info.colors,
+                traffic: info.traffic,
+                handle,
+                npc: None,
+                target: info.state,
+                target_time: Instant::now(),
+                new_rotation: true,
+                heading: heading_from_dir(info.state.forward.x, info.state.forward.y),
+                speed: 0.0,
+                driver_model: 7,
+                driver: info.driver,
+                passengers: info.passengers,
+                ai_time: Instant::now(),
+                ai_target: Vec3::ZERO,
+                waypoints: vec![],
+                tuning: info.tuning.clone(),
+                applied: None,
+                spawned_by_us: false,
+            },
+        );
+    }
+
+    fn adopt_local_car(&mut self, vid: VehicleId, local: LocalCar) {
+        let v = self.vehicles.entry(vid).or_insert_with(|| NetVehicle {
+            model: local.model,
+            colors: [0, 0],
+            traffic: false,
+            handle: None,
+            npc: None,
+            target: VehicleState { id: vid, pos: local.pos, health: 1000.0, ..Default::default() },
+            target_time: Instant::now(),
+            new_rotation: false,
+            heading: 0.0,
+            speed: 0.0,
+            driver_model: 7,
+            driver: None,
+            passengers: vec![],
+            ai_time: Instant::now(),
+            ai_target: Vec3::ZERO,
+                waypoints: vec![],
+                tuning: Default::default(),
+                applied: None,
+                spawned_by_us: false,
+        });
+        if v.handle.is_none() {
+            v.handle = Some(local.handle);
+        }
+    }
+
+    fn on_occupancy(&mut self, vid: VehicleId, driver: Option<Occupant>, passengers: Vec<Option<Occupant>>) {
+        if let Some(v) = self.vehicles.get_mut(&vid) {
+            v.driver = driver;
+            v.passengers = passengers.clone();
+        }
+        let seat_of = |pid: PlayerId| -> Option<Seat> {
+            if driver == Some(Occupant::Player(pid)) {
+                return Some(Seat::Driver);
+            }
+            passengers.iter().position(|s| *s == Some(Occupant::Player(pid))).map(|i| Seat::Passenger(i as u8))
+        };
+        for (pid, rp) in self.players.iter_mut() {
+            match seat_of(*pid) {
+                Some(seat) => {
+                    if rp.seat != Some((vid, seat)) {
+                        rp.seat = Some((vid, seat));
+                        rp.seat_task = None;
+                    }
+                }
+                None => {
+                    if rp.seat.map(|(v, _)| v) == Some(vid) {
+                        rp.seat = None;
+                        rp.leave_task = None;
+                    }
+                }
+            }
+        }
+        if let Some(me) = self.my_id {
+            if self.my_seat.map(|(v, _)| v) == Some(vid) && seat_of(me).is_none() {
+                self.my_seat = None;
+                self.entering = None;
+            }
+        }
+    }
+
+    fn on_mission_view(&mut self, view: Option<MissionView>) {
+        let new_target = view.as_ref().and_then(|v| v.target.map(|t| (t, v.radius)));
+        let old_target = self.mission_blip.as_ref().map(|(_, _, p)| *p);
+        // Moving targets (a mission car) only re-blip after moving a few metres.
+        let moved = match (new_target, old_target) {
+            (Some((n, _)), Some(o)) => n.distance(o) > 5.0,
+            (None, None) => false,
+            _ => true,
+        };
+        if moved {
+            if let Some((b, s, _)) = self.mission_blip.take() {
+                Cmd::new(op::REMOVE_BLIP).i(b).run();
+                if let Some(s) = s {
+                    Cmd::new(op::REMOVE_SPHERE).i(s).run();
+                }
+            }
+            if let Some((t, r)) = new_target {
+                let b = Cmd::new(op::ADD_BLIP_FOR_COORD).f(t.x).f(t.y).f(t.z).out(0).run().handle(0);
+                let s = (r >= 1.0).then(|| Cmd::new(op::ADD_SPHERE).f(t.x).f(t.y).f(t.z).f(r.min(8.0)).out(0).run().handle(0));
+                self.mission_blip = Some((b, s, t));
+            }
+        }
+        let changed = match (&self.mission, &view) {
+            (Some(a), Some(b)) => a.step != b.step || a.id != b.id,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if let (true, Some(v)) = (changed, &view) {
+            game::help_message(&format!("{} ({}/{}): {}", v.title, v.step, v.steps, v.objective));
+        } else if let Some(v) = &view {
+            if let Some(s) = v.seconds_left {
+                if s > 0 && (s <= 10 || s % 30 == 0) && self.mission.as_ref().and_then(|m| m.seconds_left) != Some(s) {
+                    game::help_message(&format!("{}: {}s left", v.objective, s));
+                }
+            }
+        }
+        self.mission = view;
+    }
+
+    // ----------------------------------------------------------- local side
+
+    fn first_spawn(&mut self, pchar: Handle) {
+        self.spawned = true;
+        apply_local_appearance(&self.appearance);
+        // Stay where the save game put us. Teleporting to the server's spawn
+        // point used to leave a save that starts in a safehouse interior
+        // "indoors" at street coordinates: an empty grey void.
+        let _ = (pchar, self.spawn);
+        crate::log!("spawned locally with skin {}", self.appearance.skin);
+    }
+
+    /// (model name, kind) of a vehicle model, from vehicles.ide.
+    fn model_info(&self, model: u16) -> (String, String) {
+        self.vehicle_models.get(&model).cloned().unwrap_or_else(|| (format!("model {model}"), "car".into()))
+    }
+
+    fn refresh_tuning_page(&mut self, car: Option<Handle>) {
+        if !self.menu.open {
+            return;
+        }
+        let key = car.and_then(|h| {
+            let ptr = game::vehicle_ptr(h)?;
+            let vid = self.vehicle_id_by_handle(h);
+            let (tuning, colors) = match vid.and_then(|id| self.vehicles.get(&id)) {
+                Some(v) => (v.tuning.clone(), v.colors),
+                None => (Default::default(), unsafe { [crate::mem::read(ptr + game::VEH_COLOR1), crate::mem::read(ptr + game::VEH_COLOR2)] }),
+            };
+            let jobs = Cmd::new(op::GET_NUM_AVAILABLE_PAINTJOBS).i(h).out(0).run().vars[0].clamp(0, 8) as u8;
+            Some((h, tuning, colors, jobs))
+        });
+        if key == self.tune_page {
+            return;
+        }
+        let items = match &key {
+            None => crate::menu::tuning_items(None),
+            Some((h, tuning, colors, jobs)) => {
+                let model = game::vehicle_ptr(*h).map(|p| unsafe { crate::mem::read::<u16>(p + game::ENT_MODEL) }).unwrap_or(0);
+                let (name, kind) = self.model_info(model);
+                let takes_parts = kind == "car";
+                let view = crate::menu::TuneView {
+                    car_label: name.clone(),
+                    parts: if takes_parts { self.tuning_data.parts_for(&name) } else { vec![] },
+                    colours: &self.tuning_data.colours,
+                    paintjobs: *jobs,
+                    tuning,
+                    colors: *colors,
+                };
+                crate::menu::tuning_items(Some(&view))
+            }
+        };
+        self.menu.set_tuning(items);
+        self.tune_page = key;
+    }
+
+    fn tune_action(&mut self, a: crate::menu::Action, car: Option<Handle>) {
+        use crate::menu::Action as A;
+        let Some(h) = car else {
+            self.menu.notify("Get in a vehicle first");
+            return;
+        };
+        let Some(ptr) = game::vehicle_ptr(h) else { return };
+        let Some(vid) = self.vehicle_id_by_handle(h) else {
+            self.menu.notify("Vehicle not synced yet - try again");
+            return;
+        };
+        let data = &self.tuning_data;
+        let Some(v) = self.vehicles.get_mut(&vid) else { return };
+        let mut t = v.tuning.clone();
+        let mut colors = v.colors;
+        let msg: String = match a {
+            A::Part(id) => {
+                if t.parts.contains(&id) {
+                    t.parts.retain(|p| *p != id);
+                    "Part removed".into()
+                } else {
+                    // one part per slot: replace whatever is in this category
+                    let cat = data.part(id).map(|p| p.category).unwrap_or("Extras");
+                    if cat != "Extras" {
+                        t.parts.retain(|p| data.part(*p).map(|q| q.category) != Some(cat));
+                    }
+                    t.parts.push(id);
+                    format!("Installed {}", data.part(id).map(|p| p.label.as_str()).unwrap_or("part"))
+                }
+            }
+            A::RemoveCategory(cat) => {
+                t.parts.retain(|p| data.part(*p).map(|q| q.category) != Some(cat));
+                format!("Removed {}", cat.to_ascii_lowercase())
+            }
+            A::Paintjob(j) => {
+                t.paintjob = j;
+                if j.is_some() { "Paint job applied".into() } else { "Paint job removed".into() }
+            }
+            A::Colour { slot, index } => {
+                colors[slot as usize] = index;
+                "Colour changed".into()
+            }
+            A::WheelColour(c) => {
+                t.wheel_colour = c;
+                if c.is_some() { "Wheel colour changed".into() } else { "Stock wheels".into() }
+            }
+            A::RandomColours => {
+                let n = data.colours.len().max(2) as u32;
+                let r = Instant::now().elapsed().as_nanos() as u32 ^ (unsafe { game::position(ptr) }.x.to_bits());
+                colors = [(r % n) as u8, ((r / 7 + 31) % n) as u8];
+                t.paintjob = None;
+                "Random colours".into()
+            }
+            A::Engine(n) => {
+                t.engine = n;
+                if n == 0 { "Stock engine".into() } else { format!("Engine stage {n}") }
+            }
+            A::Brakes(n) => {
+                t.brakes = n;
+                if n == 0 { "Stock brakes".into() } else { format!("Brakes stage {n}") }
+            }
+            A::BulletproofTyres(on) => {
+                t.bulletproof_tyres = on;
+                if on { "Bulletproof tyres".into() } else { "Normal tyres".into() }
+            }
+            A::CarArmour(on) => {
+                t.armour = on;
+                if on { "Armour on".into() } else { "Armour off".into() }
+            }
+            A::TuneReset => {
+                t = Default::default();
+                "Tuning reset".into()
+            }
+            _ => return,
+        };
+        v.tuning = t.clone();
+        v.colors = colors;
+        self.net.send(ClientMsg::TuneVehicle { id: vid, colors, tuning: t }, true);
+        self.menu.notify(msg);
+    }
+
+    /// Send our real CJ outfit (shop clothes, haircut, tattoos, fat/muscle)
+    /// whenever it changes, so others build exactly the same CJ.
+    fn check_outfit(&mut self, me: usize) {
+        if self.last_desc_check.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_desc_check = Instant::now();
+        if unsafe { game::model(me) } != 0 || self.appearance.custom.is_some() {
+            return;
+        }
+        let Some(desc) = read_clothes_desc(me) else { return };
+        if self.appearance.cj_desc.as_ref() == Some(&desc) && self.appearance.skin == CJ_SKIN {
+            return;
+        }
+        self.appearance.skin = CJ_SKIN;
+        self.appearance.cj_desc = Some(desc);
+        crate::log!("outfit changed; sending it");
+        *self.net.current_appearance.lock().unwrap() = Some(self.appearance.clone());
+        self.net.send(ClientMsg::SetAppearance(self.appearance.clone()), true);
+    }
+
+    /// Our bodyguards / spawned people, for the other players' screens.
+    fn send_owned_peds(&mut self) {
+        if self.last_owned_send.elapsed() < Duration::from_millis(120) {
+            return;
+        }
+        self.last_owned_send = Instant::now();
+        let mut list = vec![];
+        for &h in &self.menu_peds {
+            let Some((_, ptr)) = ped_valid(Some(h)) else { continue };
+            let Some(&(id, model)) = self.menu_ped_info.get(&h) else { continue };
+            unsafe {
+                let weapon = Cmd::new(op::GET_CURRENT_CHAR_WEAPON).i(h).out(0).run().handle(0).clamp(0, 46) as u8;
+                let firing = game::active_weapon(ptr).0 == 1;
+                let f = game::forward(ptr);
+                let pos = game::position(ptr);
+                list.push(protocol::OwnedPed {
+                    id,
+                    model,
+                    pos,
+                    vel: game::velocity(ptr),
+                    heading: game::heading(ptr),
+                    weapon,
+                    firing,
+                    aim: pos + Vec3::new(f.x, f.y, 0.0) * 20.0,
+                    dead: Cmd::new(op::IS_CHAR_DEAD).i(h).run().cond,
+                });
+            }
+        }
+        self.menu_ped_info.retain(|h, _| self.menu_peds.contains(h));
+        if !list.is_empty() || self.last_owned_count > 0 {
+            self.net.send(ClientMsg::OwnedPeds(list.clone()), false);
+        }
+        self.last_owned_count = list.len();
+    }
+
+    /// Show other players' bodyguards / spawned people.
+    fn update_owned_peds(&mut self, my_pos: Vec3) {
+        self.owned.retain(|_, o| {
+            if o.time.elapsed() > Duration::from_secs(3) {
+                if let Some((h, _)) = ped_valid(o.handle.take()) {
+                    Cmd::new(op::DELETE_CHAR).i(h).run();
+                }
+                return false;
+            }
+            true
+        });
+        for o in self.owned.values_mut() {
+            let s = o.state;
+            let dist = s.pos.distance(my_pos);
+            let Some((h, ptr)) = ped_valid(o.handle) else {
+                o.handle = None;
+                if !s.dead && dist < 200.0 && game::ped_slots_free() > PED_POOL_RESERVE && game::request_model(s.model) {
+                    let c = Cmd::new(op::CREATE_CHAR).i(8).i(s.model as i32).f(s.pos.x).f(s.pos.y).f(s.pos.z - 1.0).out(0).run().handle(0);
+                    if let Some((c, _)) = ped_valid(Some(c)) {
+                        // damage is decided on the owner's game
+                        Cmd::new(op::SET_CHAR_PROOFS).i(c).b(true).b(true).b(true).b(true).b(true).run();
+                        Cmd::new(op::SET_CHAR_HEADING).i(c).f(deg(s.heading)).run();
+                        o.handle = Some(c);
+                        o.weapon = 0;
+                    }
+                    game::release_model(s.model);
+                }
+                continue;
+            };
+            if dist > 230.0 {
+                Cmd::new(op::DELETE_CHAR).i(h).run();
+                o.handle = None;
+                continue;
+            }
+            if s.dead {
+                if !Cmd::new(op::IS_CHAR_DEAD).i(h).run().cond {
+                    Cmd::new(op::SET_CHAR_PROOFS).i(h).b(false).b(false).b(false).b(false).b(false).run();
+                    Cmd::new(op::SET_CHAR_HEALTH).i(h).i(0).run();
+                }
+                continue;
+            }
+            if s.weapon != o.weapon {
+                if s.weapon == 0 {
+                    Cmd::new(op::REMOVE_ALL_CHAR_WEAPONS).i(h).run();
+                } else if let Some(m) = game::weapon_model(s.weapon) {
+                    if game::request_model(m) {
+                        Cmd::new(op::GIVE_WEAPON_TO_CHAR).i(h).i(s.weapon as i32).i(9999).run();
+                        Cmd::new(op::SET_CURRENT_CHAR_WEAPON).i(h).i(s.weapon as i32).run();
+                        o.weapon = s.weapon;
+                    }
+                }
+                if s.weapon == 0 {
+                    o.weapon = 0;
+                }
+            }
+            let age = o.time.elapsed().as_secs_f32().min(0.4);
+            let target = s.pos + s.vel * age;
+            let cur = unsafe { game::position(ptr) };
+            let err = (target - cur).length_2d();
+            if err > 8.0 || (target.z - cur.z).abs() > 4.0 {
+                Cmd::new(op::SET_CHAR_COORDINATES).i(h).f(target.x).f(target.y).f(target.z - 1.0).run();
+                o.task_time = Instant::now() - Duration::from_secs(10);
+                continue;
+            }
+            if s.firing && s.weapon != 0 && !game::is_melee(s.weapon) {
+                if !o.shooting || o.task_time.elapsed() > Duration::from_millis(400) {
+                    Cmd::new(op::TASK_SHOOT_AT_COORD).i(h).f(s.aim.x).f(s.aim.y).f(s.aim.z).i(1000).run();
+                    o.task_time = Instant::now();
+                    o.shooting = true;
+                }
+                continue;
+            }
+            if o.shooting {
+                Cmd::new(op::CLEAR_CHAR_TASKS).i(h).run();
+                o.shooting = false;
+            }
+            let speed = s.vel.length_2d();
+            if speed > 0.4 || err > 1.5 {
+                if o.task_time.elapsed() > Duration::from_millis(300) || target.distance(o.task_target) > 1.5 {
+                    let mode = if speed > 4.5 { game::MOVE_SPRINT } else if speed > 2.2 { game::MOVE_RUN } else { game::MOVE_WALK };
+                    let goal = s.pos + s.vel * 0.6;
+                    Cmd::new(op::TASK_GO_STRAIGHT_TO_COORD).i(h).f(goal.x).f(goal.y).f(goal.z).i(mode).i(20000).run();
+                    o.task_time = Instant::now();
+                    o.task_target = target;
+                }
+            } else if o.task_time.elapsed() > Duration::from_millis(300) {
+                Cmd::new(op::SET_CHAR_HEADING).i(h).f(deg(s.heading)).run();
+            }
+        }
+    }
+
+    fn my_driven_vehicle(&self) -> Option<VehicleId> {
+        match self.my_seat {
+            Some((v, Seat::Driver)) => Some(v),
+            _ => None,
+        }
+    }
+
+    fn vehicle_id_by_handle(&self, h: Handle) -> Option<VehicleId> {
+        self.vehicles.iter().find(|(_, v)| v.handle == Some(h)).map(|(id, _)| *id)
+    }
+
+    fn update_local(&mut self, pchar: Handle, me: usize, car: Option<Handle>) {
+        // Finish or time out a granted entry.
+        if let Some((vid, seat, since, issued)) = self.entering {
+            let vh = self.vehicles.get(&vid).and_then(|v| veh_valid(v.handle));
+            if car.is_some() && vh.map(|(h, _)| h) == car {
+                self.entering = None;
+            } else if since.elapsed() > Duration::from_secs(8) || vh.is_none() {
+                self.net.send(ClientMsg::ExitVehicle { vehicle: vid }, true);
+                self.entering = None;
+                self.my_seat = None;
+            } else if !issued {
+                let (h, vp) = vh.unwrap();
+                // The server gave us this seat, so anyone else in it on our screen is
+                // stale (unless we're hijacking on purpose): move them out first, or
+                // the door animation drags them out like a carjacking.
+                if !self.enter_jacking {
+                    self.clear_stale_occupant(vp, seat, me);
+                }
+                // The door animation gives up on a moving car (a car someone else
+                // drives is never perfectly still here): warp straight in instead.
+                let moving = unsafe { game::velocity(vp) }.length() > 1.5;
+                if moving {
+                    warp_into(pchar, h, seat);
+                    self.enter_warped = true;
+                } else {
+                    match seat {
+                        Seat::Driver => Cmd::new(op::TASK_ENTER_CAR_AS_DRIVER).i(pchar).i(h).i(20000).run(),
+                        Seat::Passenger(i) => Cmd::new(op::TASK_ENTER_CAR_AS_PASSENGER).i(pchar).i(h).i(20000).i(i as i32).run(),
+                    };
+                }
+                self.entering = Some((vid, seat, since, true));
+            } else if !self.enter_warped && since.elapsed() > Duration::from_millis(3500) {
+                // door animation stalled (blocked door, car nudged): just get in
+                let (h, vp) = vh.unwrap();
+                if !self.enter_jacking {
+                    self.clear_stale_occupant(vp, seat, me);
+                }
+                crate::log!("enter animation stalled; warping into {seat:?}");
+                warp_into(pchar, h, seat);
+                self.enter_warped = true;
+            }
+        }
+
+        // Got out (or fell off a bike) on our own.
+        if let Some((vid, _)) = self.my_seat {
+            let my_vh = self.vehicles.get(&vid).and_then(|v| v.handle);
+            if self.entering.is_none() && (car.is_none() || car != my_vh) {
+                self.net.send(ClientMsg::ExitVehicle { vehicle: vid }, true);
+                self.my_seat = None;
+                // We left it: it's parked right here now (not wherever we got in).
+                let me = self.my_id;
+                if let Some(v) = self.vehicles.get_mut(&vid) {
+                    if let Some((_, vp)) = veh_valid(v.handle) {
+                        let (right, forward, up) = unsafe { game::rotation(vp) };
+                        v.target = VehicleState { id: vid, pos: unsafe { game::position(vp) }, right, forward, up, health: unsafe { crate::mem::read::<f32>(vp + game::VEH_HEALTH) }, ..Default::default() };
+                        v.target_time = Instant::now() - Duration::from_secs(1);
+                    }
+                    if matches!(v.driver, Some(Occupant::Player(p)) if Some(p) == me) {
+                        v.driver = None;
+                    }
+                }
+            }
+        }
+
+        // In a car the server doesn't know we're in (e.g. put there by a story script).
+        if let (Some(h), None, None, None) = (car, self.my_seat, self.entering.as_ref(), self.pending_req.as_ref()) {
+            if self.auto_register_at.elapsed() > Duration::from_secs(2) {
+                self.auto_register_at = Instant::now();
+                self.request_enter_handle(h, true);
+            }
+        }
+
+        // Ejected but still sitting there: get out.
+        if let Some((t, _)) = self.ejected {
+            if t.elapsed() > Duration::from_secs(4) {
+                if car.is_some() && self.my_seat.is_none() {
+                    Cmd::new(op::TASK_LEAVE_ANY_CAR).i(pchar).run();
+                }
+                self.ejected = None;
+            }
+        }
+
+        if self.last_send.elapsed() < SEND_EVERY {
+            return;
+        }
+        self.last_send = Instant::now();
+        unsafe {
+            match (car.and_then(|h| game::vehicle_ptr(h).map(|p| (h, p))), self.my_seat) {
+                (Some((_, vp)), Some((vid, Seat::Driver))) if self.entering.is_none() => {
+                    let (right, forward, up) = game::rotation(vp);
+                    let state = VehicleState {
+                        id: vid,
+                        pos: game::position(vp),
+                        vel: game::velocity(vp),
+                        turn: game::turn_speed(vp),
+                        right,
+                        forward,
+                        up,
+                        health: crate::mem::read::<f32>(vp + game::VEH_HEALTH),
+                        steer: crate::mem::read::<f32>(vp + game::VEH_STEER),
+                        gas: crate::mem::read::<f32>(vp + game::VEH_GAS),
+                        brake: crate::mem::read::<f32>(vp + game::VEH_BRAKE),
+                        handbrake: game::handbrake(vp),
+                    };
+                    // Our own record follows the car too, so nothing ever pulls it back
+                    // to where we got in (e.g. right after we climb out).
+                    if let Some(v) = self.vehicles.get_mut(&vid) {
+                        v.target = state;
+                        v.target_time = Instant::now();
+                    }
+                    self.net.send(ClientMsg::Driving(state), false);
+                }
+                (Some((_, vp)), Some((vid, seat))) => {
+                    self.net.send(ClientMsg::Passenger { vehicle: vid, seat, pos: game::position(vp) }, false);
+                }
+                _ => {
+                    let vel = game::velocity(me);
+                    let crouched = Cmd::new(op::IS_CHAR_DUCKING).i(pchar).run().cond;
+                    let weapon = Cmd::new(op::GET_CURRENT_CHAR_WEAPON).i(pchar).out(0).run().handle(0).clamp(0, 46) as u8;
+                    let aiming = crate::mem::read::<i16>(game::PAD0 + game::PAD_AIM) != 0;
+                    // Firing = a shot actually went off (weapon state / ammo), not the raw
+                    // button: on PC that button reads as held far more often than you shoot.
+                    let (wstate, clip, total) = game::active_weapon(me);
+                    // The weapon state of a slot is left at "firing" when you switch away
+                    // mid-shot (scrolling, getting on a bike), so on its own it means
+                    // nothing: it only counts while the fire button is held. Ammo going
+                    // down on the same weapon is a real shot.
+                    let fire_btn = crate::mem::read::<i16>(game::PAD0 + game::PAD_FIRE) != 0;
+                    let switched = self.last_ammo.0 != weapon;
+                    let shot = !switched && ((wstate == 1 && fire_btn) || clip < self.last_ammo.1 || total < self.last_ammo.2);
+                    self.last_ammo = (weapon, clip, total);
+                    if switched {
+                        self.last_shot = Instant::now() - Duration::from_secs(10);
+                    }
+                    if shot {
+                        self.last_shot = Instant::now();
+                    }
+                    if fire_btn && !self.prev_fire_btn {
+                        self.fire_pressed = Instant::now();
+                    }
+                    self.prev_fire_btn = fire_btn;
+                    let firing = if game::is_melee(weapon) {
+                        // swings for a while after a real press, never forever on a stuck button
+                        fire_btn && self.fire_pressed.elapsed() < Duration::from_millis(1500)
+                    } else {
+                        self.last_shot.elapsed() < Duration::from_millis(250)
+                    };
+                    let aim = if aiming || firing { camera_aim_point() } else { Vec3::ZERO };
+                    self.net.send(
+                        ClientMsg::OnFoot(OnFootState {
+                            pos: game::position(me),
+                            vel,
+                            heading: game::heading(me),
+                            move_state: MoveState::from_speed(vel.length_2d()),
+                            crouched,
+                            health: crate::mem::read(me + game::PED_HEALTH),
+                            armor: crate::mem::read(me + game::PED_ARMOR),
+                            weapon,
+                            aiming,
+                            firing,
+                            aim,
+                            power: self.powers.flags(),
+                        }),
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
+    fn update_f_key(&mut self, me: usize) {
+        if let Some((vid, _, since, _)) = self.entering {
+            // a fresh F press while walking to the car cancels it
+            let down = key_down(VK_F) || key_down(VK_RETURN);
+            if down && !self.f_latch && since.elapsed() > Duration::from_millis(600) {
+                crate::log!("enter cancelled");
+                Cmd::new(op::CLEAR_CHAR_TASKS).i(game::player_char()).run();
+                self.net.send(ClientMsg::ExitVehicle { vehicle: vid }, true);
+                self.entering = None;
+                self.my_seat = None;
+                self.f_latch = true;
+            }
+            self.f_since = None;
+            return;
+        }
+        if let Some((t, _)) = &self.pending_req {
+            if t.elapsed() < Duration::from_secs(3) {
+                return;
+            }
+            self.pending_req = None;
+        }
+        let down = key_down(VK_F) || key_down(VK_RETURN);
+        match (down, self.f_since) {
+            (true, None) => {
+                self.f_since = Some(Instant::now());
+                self.f_fired = false;
+            }
+            (true, Some(t)) if !self.f_fired && t.elapsed() >= HOLD_TO_HIJACK => {
+                self.f_fired = true;
+                self.f_latch = true;
+                self.request_enter_nearest(me, true);
+            }
+            (false, Some(_)) => {
+                if !self.f_fired {
+                    self.f_latch = true;
+                    self.request_enter_nearest(me, false);
+                }
+                self.f_since = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// Someone sitting in `seat` who shouldn't be (per the server): a leftover
+    /// stand-in is moved out next to the car, a stray game ped is removed.
+    fn clear_stale_occupant(&self, vp: usize, seat: Seat, me: usize) {
+        let occ: usize = unsafe {
+            match seat {
+                Seat::Driver => crate::mem::read(vp + game::VEH_DRIVER),
+                Seat::Passenger(i) => crate::mem::read(vp + game::VEH_PASSENGERS + (i as usize).min(7) * 4),
+            }
+        };
+        if occ == 0 || occ == me {
+            return;
+        }
+        let Some(h) = game::ped_handle(occ) else { return };
+        let is_stand_in = self.players.values().any(|rp| rp.ped == Some(h));
+        if is_stand_in {
+            let p = unsafe { game::position(vp) };
+            let (r, _, _) = unsafe { game::rotation(vp) };
+            let out = p + r * 2.5;
+            Cmd::new(op::WARP_CHAR_FROM_CAR_TO_COORD).i(h).f(out.x).f(out.y).f(out.z).run();
+        } else {
+            Cmd::new(op::DELETE_CHAR).i(h).run();
+        }
+        crate::log!("cleared a stale occupant from {seat:?}");
+    }
+
+    fn request_enter_nearest(&mut self, me: usize, hijack: bool) {
+        let my_pos = unsafe { game::position(me) };
+        let Some(pool) = (unsafe { game::Pool::vehicles() }) else { return };
+        let nearest = unsafe {
+            pool.iter()
+                .map(|p| (p, game::position(p).distance(my_pos)))
+                .filter(|(p, d)| *d < ENTER_RANGE && crate::mem::read::<f32>(*p + game::VEH_HEALTH) > 0.0)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+        };
+        let Some((ptr, _)) = nearest else { return };
+        if let Some(h) = game::vehicle_handle(ptr) {
+            self.request_enter_handle(h, hijack);
+        }
+    }
+
+    fn request_enter_handle(&mut self, h: Handle, hijack: bool) {
+        let Some(ptr) = game::vehicle_ptr(h) else { return };
+        let maxp = Cmd::new(op::GET_MAXIMUM_NUMBER_OF_PASSENGERS).i(h).out(0).run().handle(0).clamp(0, MAX_PASSENGERS as i32) as u8;
+        let (vref, local) = match self.vehicle_id_by_handle(h) {
+            Some(id) => (VehicleRef::Net(id), None),
+            None => unsafe {
+                let lv = LocalVehicle {
+                    model: game::model(ptr),
+                    colors: [crate::mem::read(ptr + game::VEH_COLOR1), crate::mem::read(ptr + game::VEH_COLOR2)],
+                    pos: game::position(ptr),
+                    heading: game::heading(ptr),
+                };
+                (VehicleRef::Local(lv), Some(LocalCar { handle: h, model: lv.model, pos: lv.pos }))
+            },
+        };
+        crate::log!("enter request {vref:?} hijack={hijack} maxp={maxp}");
+        self.net.send(ClientMsg::EnterRequest { vehicle: vref, hijack, max_passengers: maxp }, true);
+        self.pending_req = Some((Instant::now(), local));
+    }
+
+    // -------------------------------------------------------- remote players
+
+    fn update_remote_players(&mut self, my_pos: Vec3) {
+        let vehicles = &self.vehicles;
+        let can_build_cj = self.can_build_cj;
+        let local_is_cj = game::player_ped().is_some_and(|p| unsafe { game::model(p) } == 0);
+        let mut upgraded = false;
+        for rp in self.players.values_mut() {
+            if ped_valid(rp.ped).is_none() {
+                rp.ped = None;
+            }
+            update_far_blip(rp);
+            let seat_vehicle = rp.seat.and_then(|(vid, seat)| vehicles.get(&vid).and_then(|v| veh_valid(v.handle)).map(|vh| (vh, seat)));
+            let anchor = match seat_vehicle {
+                Some(((_, vp), _)) => unsafe { game::position(vp) },
+                None if rp.has_state => rp.state.pos,
+                None => continue,
+            };
+            let dist = my_pos.distance(anchor);
+
+            // Stream in / out.
+            if ped_valid(rp.ped).is_none() {
+                rp.ped = None;
+                if dist < SPAWN_RADIUS {
+                    spawn_remote_ped(rp, anchor, can_build_cj && !upgraded, local_is_cj);
+                    upgraded |= rp.appearance.skin == CJ_SKIN && !rp.generic_cj;
+                }
+                continue;
+            }
+            // A CJ shown as the generic stand-in: rebuild in their clothes once
+            // we can (one per frame; only while they're on foot).
+            if rp.generic_cj && can_build_cj && !upgraded {
+                destroy_remote_ped(rp);
+                spawn_remote_ped(rp, anchor, true, local_is_cj);
+                upgraded = true;
+                // driving: straight back into the seat, no walk-up animation
+                if let (Some(((vh, _), seat)), Some((ped, _))) = (seat_vehicle, ped_valid(rp.ped)) {
+                    match seat {
+                        Seat::Driver => Cmd::new(op::WARP_CHAR_INTO_CAR).i(ped).i(vh).run(),
+                        Seat::Passenger(i) => Cmd::new(op::WARP_CHAR_INTO_CAR_AS_PASSENGER).i(ped).i(vh).i(i as i32).run(),
+                    };
+                    rp.seat_task = Some(Instant::now());
+                }
+                continue;
+            }
+            if dist > DESPAWN_RADIUS {
+                destroy_remote_ped(rp);
+                continue;
+            }
+            let (ped, pp) = ped_valid(rp.ped).unwrap();
+
+            // Vehicle seat.
+            if let Some(((vh, vp), seat)) = seat_vehicle {
+                rp.leave_task = None;
+                let inside = Cmd::new(op::IS_CHAR_IN_CAR).i(ped).i(vh).run().cond;
+                if inside {
+                    continue;
+                }
+                let near = unsafe { game::position(pp).distance(game::position(vp)) } < 10.0;
+                // Never use the door animation on a moving car (it fails) or into a
+                // passenger seat someone sits in (it jacks them): warp instead.
+                let moving = unsafe { game::velocity(vp) }.length() > 1.5;
+                let seat_taken = match seat {
+                    Seat::Passenger(i) => (unsafe { crate::mem::read::<usize>(vp + game::VEH_PASSENGERS + (i as usize).min(7) * 4) }) != 0,
+                    Seat::Driver => false,
+                };
+                if seat_taken {
+                    // whoever's there is stale (the server owns seats): move them out
+                    let occ: usize = unsafe { crate::mem::read(vp + game::VEH_PASSENGERS + (match seat { Seat::Passenger(i) => i as usize, _ => 0 }).min(7) * 4) };
+                    if let Some(oh) = game::ped_handle(occ) {
+                        if oh != ped && Some(occ) != game::player_ped() {
+                            let p = unsafe { game::position(vp) };
+                            let (r, _, _) = unsafe { game::rotation(vp) };
+                            let out = p + r * 2.5;
+                            Cmd::new(op::WARP_CHAR_FROM_CAR_TO_COORD).i(oh).f(out.x).f(out.y).f(out.z).run();
+                        }
+                    }
+                }
+                if (moving || seat_taken) && rp.seat_task.is_none() {
+                    rp.seat_task = Some(Instant::now() - Duration::from_secs(60));
+                }
+                match rp.seat_task {
+                    None if near => {
+                        // Walk over and use the door: native open/jack/climb-in animations.
+                        match seat {
+                            Seat::Driver => Cmd::new(op::TASK_ENTER_CAR_AS_DRIVER).i(ped).i(vh).i(20000).run(),
+                            Seat::Passenger(i) => Cmd::new(op::TASK_ENTER_CAR_AS_PASSENGER).i(ped).i(vh).i(20000).i(i as i32).run(),
+                        };
+                        rp.seat_task = Some(Instant::now());
+                    }
+                    Some(t) if t.elapsed() < Duration::from_millis(3500) => {}
+                    _ => {
+                        // Too far, or the animation got stuck: warp in.
+                        match seat {
+                            Seat::Driver => Cmd::new(op::WARP_CHAR_INTO_CAR).i(ped).i(vh).run(),
+                            Seat::Passenger(i) => Cmd::new(op::WARP_CHAR_INTO_CAR_AS_PASSENGER).i(ped).i(vh).i(i as i32).run(),
+                        };
+                        rp.seat_task = Some(Instant::now());
+                    }
+                }
+                continue;
+            }
+
+            // Should be on foot.
+            if Cmd::new(op::IS_CHAR_IN_ANY_CAR).i(ped).run().cond {
+                if rp.leave_task.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
+                    Cmd::new(op::TASK_LEAVE_ANY_CAR).i(ped).run();
+                    rp.leave_task = Some(Instant::now());
+                }
+                continue;
+            }
+            let power = rp.state.power;
+            if power & (protocol::POWER_AURA | protocol::POWER_FLYING) != 0 {
+                let p = unsafe { game::position(pp) };
+                crate::powers::draw_aura(p, if power & protocol::POWER_AURA != 0 { 70.0 } else { 20.0 });
+            }
+            if power & protocol::POWER_FLYING != 0 {
+                let age = rp.state_time.elapsed().as_secs_f32().min(0.4);
+                crate::powers::steer_flying_remote(ped, pp, rp.state.pos + rp.state.vel * age, rp.state.vel, rp.state.heading);
+                continue;
+            }
+            if remote_combat(rp, ped, pp, my_pos) {
+                continue; // combat tasks own the ped this frame
+            }
+            steer_remote_ped(rp, ped, pp);
+        }
+    }
+
+    // ------------------------------------------------------------- vehicles
+
+    fn update_vehicles(&mut self, my_pos: Vec3, my_car: Option<Handle>) {
+        let my_id = self.my_id;
+        let my_vehicle = self.my_seat.map(|(v, _)| v);
+        let dt = self.tune_time.elapsed().as_secs_f32().min(0.1);
+        self.tune_time = Instant::now();
+        let mut remove = vec![];
+        let ids: Vec<VehicleId> = self.vehicles.keys().copied().collect();
+        for id in ids {
+            let v = self.vehicles.get_mut(&id).unwrap();
+            if v.handle.is_some() && veh_valid(v.handle).is_none() {
+                v.handle = None; // destroyed by the game (exploded and cleaned up)
+                v.npc = None;
+            }
+            let mine = my_vehicle == Some(id) || (my_car.is_some() && v.handle == my_car);
+            let pos = v.target.pos;
+            let dist = my_pos.distance(pos);
+
+            if v.traffic && v.target_time.elapsed() > TRAFFIC_STALE && !mine {
+                remove.push(id);
+                continue;
+            }
+            match veh_valid(v.handle) {
+                None => {
+                    // Never spawn traffic into a spot another car occupies (instant pile-up).
+                    let ready = !v.traffic
+                        || (game::vehicle_slots_free() > 10
+                            && game::ped_slots_free() > 15
+                            && game::request_model(v.model) & game::request_model(v.driver_model));
+                    if dist < SPAWN_RADIUS && ready && (!v.traffic || spot_clear(pos, 5.5)) {
+                        let heading = if v.traffic { v.heading } else { heading_from_dir(v.target.forward.x, v.target.forward.y) };
+                        v.handle = spawn_vehicle(v.model, v.colors, pos, heading);
+                        v.spawned_by_us = v.handle.is_some();
+                        if v.traffic {
+                            if let Some(h) = v.handle {
+                                // Crash damage is what made AI traffic blow up; bullets/explosions still hurt.
+                                Cmd::new(op::SET_CAR_PROOFS).i(h).b(false).b(false).b(false).b(true).b(false).run();
+                                let npc = Cmd::new(op::CREATE_CHAR_INSIDE_CAR).i(h).i(game::PEDTYPE_CIVMALE).i(v.driver_model as i32).out(0).run().handle(0);
+                                game::release_model(v.driver_model);
+                                game::release_model(v.model);
+                                v.npc = ped_valid(Some(npc)).map(|(h, _)| h);
+                                if v.npc.is_none() {
+                                    crate::log!("traffic {id}: driver model {} failed to spawn (handle {npc})", v.driver_model);
+                                }
+                                // Let the game's own driving AI handle steering, throttle and brakes.
+                                Cmd::new(op::SET_CAR_DRIVING_STYLE).i(h).i(0).run();
+                                v.ai_time = Instant::now() - Duration::from_secs(10);
+                            }
+                        }
+                    }
+                }
+                Some((h, ptr)) => {
+                    // Use where the car actually is here, not just the server's idea of it,
+                    // so cars right in front of you are never deleted.
+                    let local_dist = unsafe { game::position(ptr) }.distance(my_pos);
+                    // Cars that were already in our world (story mission cars!) stay: the
+                    // game streams those itself, and deleting one fails the mission.
+                    if dist > DESPAWN_RADIUS && local_dist > DESPAWN_RADIUS && !mine && v.spawned_by_us {
+                        destroy_vehicle_local(v, &mut self.players);
+                        continue;
+                    }
+                    if v.applied.as_ref().map(|(ah, t, c)| (*ah, t, *c)) != Some((h, &v.tuning, v.colors)) {
+                        unsafe { apply_tuning(v, h, ptr, &self.tuning_data) };
+                    }
+                    let driven_by_me = matches!(v.driver, Some(Occupant::Player(p)) if Some(p) == my_id) && mine;
+                    if driven_by_me {
+                        unsafe {
+                            tuning_physics(ptr, &v.tuning, dt);
+                            coast_assist(ptr, dt);
+                        }
+                        continue; // we are authoritative
+                    }
+                    unsafe {
+                        if v.traffic {
+                            steer_traffic(v, h, ptr, my_pos);
+                        } else if matches!(v.driver, Some(Occupant::Player(_))) {
+                            steer_remote_vehicle(v, h, ptr);
+                        } else if game::status(ptr) == game::STATUS_PLAYER_REMOTE && !mine {
+                            // Remote driver got out: let it roll to a stop like a normal parked car.
+                            game::set_status(ptr, game::STATUS_ABANDONED);
+                        } else if v.target_time.elapsed() < Duration::from_millis(300) && game::position(ptr).distance(v.target.pos) > 3.0 && !mine {
+                            // Parked car someone else moved: snap it.
+                            let p = v.target.pos;
+                            Cmd::new(op::SET_CAR_COORDINATES).i(h).f(p.x).f(p.y).f(p.z).run();
+                            game::set_rotation(ptr, v.target.right, v.target.forward, v.target.up);
+                        }
+                    }
+                }
+            }
+        }
+        for id in remove {
+            self.remove_vehicle(id);
+        }
+    }
+
+    fn remove_vehicle(&mut self, id: VehicleId) {
+        let my_car = self.my_seat.map(|(v, _)| v);
+        if let Some(mut v) = self.vehicles.remove(&id) {
+            if my_car == Some(id) {
+                // We're sitting in it: keep the car, just forget the network record.
+                return;
+            }
+            destroy_vehicle_local(&mut v, &mut self.players);
+        }
+    }
+
+    // ------------------------------------------------------------- missions
+
+    fn clear_markers(&mut self) {
+        for (_, b, s) in self.markers.drain(..) {
+            if let Some(b) = b {
+                Cmd::new(op::REMOVE_BLIP).i(b).run();
+            }
+            if let Some(s) = s {
+                Cmd::new(op::REMOVE_SPHERE).i(s).run();
+            }
+        }
+    }
+
+    fn update_missions(&mut self, my_pos: Vec3) {
+        if self.markers_dirty {
+            self.markers_dirty = false;
+            for (m, b, s) in self.markers.iter_mut() {
+                let p = m.pos;
+                *b = Some(Cmd::new(op::ADD_BLIP_FOR_COORD).f(p.x).f(p.y).f(p.z).out(0).run().handle(0));
+                *s = Some(Cmd::new(op::ADD_SPHERE).f(p.x).f(p.y).f(p.z).f(MISSION_START_RADIUS).out(0).run().handle(0));
+            }
+        }
+        let hit = self.markers.iter().find(|(m, _, _)| m.pos.distance(my_pos) < MISSION_START_RADIUS).map(|(m, _, _)| (m.id.clone(), m.title.clone()));
+        let entered = hit.is_some() && !self.in_marker;
+        self.in_marker = hit.is_some();
+        if !entered || self.mission.is_some() || self.last_start_request.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        let (id, title) = hit.unwrap();
+        self.last_start_request = Instant::now();
+        crate::log!("walked into mission marker '{id}'");
+        game::help_message(&format!("Starting co-op mission: {title}"));
+        self.net.send(ClientMsg::StartMission { id }, true);
+    }
+}
+
+// ---------------------------------------------------------------- helpers
+
+/// The local CJ's clothes description (28 keys + fat + muscle).
+fn read_clothes_desc(me: usize) -> Option<Vec<u32>> {
+    unsafe {
+        let pd: usize = crate::mem::read(me + game::PED_PLAYER_DATA);
+        if pd < 0x10000 {
+            return None;
+        }
+        let desc: usize = crate::mem::read(pd + 4);
+        if desc < 0x10000 {
+            return None;
+        }
+        Some((0..0x78).step_by(4).map(|i| crate::mem::read::<u32>(desc + i)).collect())
+    }
+}
+
+fn garage_path() -> Option<std::path::PathBuf> {
+    crate::log::dir().map(|d| d.join("garage.json"))
+}
+
+fn load_garage() -> Vec<SavedVehicle> {
+    garage_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn save_garage(list: &[SavedVehicle]) {
+    if let (Some(p), Ok(json)) = (garage_path(), serde_json::to_vec_pretty(list)) {
+        let tmp = p.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
+    }
+}
+
+/// Installed custom skins: (file name, internal name).
+static SKINS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+/// internal name -> special character slot it's loaded in
+static SPECIAL_SLOTS: std::sync::Mutex<Vec<(String, u8)>> = std::sync::Mutex::new(Vec::new());
+/// Special slots we use (the high ones; story missions mostly use the low ones).
+const OUR_SLOTS: [u8; 5] = [10, 9, 8, 7, 6];
+
+/// Model id for a custom skin, loading it into a special-character slot.
+fn custom_model(name: &str) -> Option<u16> {
+    let internal = SKINS.get()?.iter().find(|(n, _)| n.eq_ignore_ascii_case(name))?.1.clone();
+    let mut slots = SPECIAL_SLOTS.lock().unwrap();
+    let mut fresh = false;
+    let slot = match slots.iter().find(|(n, _)| *n == internal) {
+        Some((_, s)) => *s,
+        None => {
+            fresh = true;
+            let free = OUR_SLOTS.iter().copied().find(|s| !slots.iter().any(|(_, t)| t == s));
+            let s = match free {
+                Some(s) => s,
+                None => {
+                    // all in use: recycle the oldest
+                    let (_, s) = slots.remove(0);
+                    s
+                }
+            };
+            slots.push((internal.clone(), s));
+            s
+        }
+    };
+    let model = 290 + slot as u16 - 1;
+    if fresh || !Cmd::new(op::HAS_SPECIAL_CHARACTER_LOADED).i(slot as i32).run().cond {
+        Cmd::new(op::LOAD_SPECIAL_CHARACTER).i(slot as i32).s(&internal).run();
+        Cmd::new(op::LOAD_ALL_MODELS_NOW).run();
+    }
+    if !Cmd::new(op::HAS_SPECIAL_CHARACTER_LOADED).i(slot as i32).run().cond {
+        crate::log!("custom skin '{name}' ({internal}) failed to load into slot {slot}");
+        slots.retain(|(n, _)| *n != internal);
+        return None;
+    }
+    Some(model)
+}
+
+fn apply_local_appearance(app: &Appearance) {
+    crate::log!("  apply appearance skin {} ({} clothes, custom {:?})", app.skin, app.clothes.len(), app.custom);
+    if let Some(m) = app.custom.as_deref().and_then(custom_model) {
+        Cmd::new(op::SET_PLAYER_MODEL).i(0).i(m as i32).run();
+        return;
+    }
+    if app.skin == CJ_SKIN {
+        Cmd::new(op::SET_PLAYER_MODEL).i(0).i(0).run();
+        for c in &app.clothes {
+            Cmd::new(op::GIVE_PLAYER_CLOTHES_OUTSIDE_SHOP).i(0).s(&c.texture).s(&c.model).i(c.body_part as i32).run();
+        }
+        Cmd::new(op::BUILD_PLAYER_MODEL).i(0).run();
+    } else {
+        game::load_model(app.skin);
+        Cmd::new(op::SET_PLAYER_MODEL).i(0).i(app.skin as i32).run();
+    }
+}
+
+const DEFAULT_CJ_CLOTHES: [(u8, &str, &str); 4] =
+    [(0, "vest", "vest"), (1, "player_face", "head"), (2, "jeansdenim", "jeans"), (3, "sneakerbincblk", "sneaker")];
+
+/// Create a CJ ped wearing `app`'s clothes. Every ped keeps its own copy of
+/// its model, so: dress the local player in those clothes, rebuild, create the
+/// ped from the rebuilt CJ model, then restore the local outfit exactly - all
+/// inside one frame. Requires the local player to be CJ and on foot.
+fn create_clothed_cj(app: &Appearance, at: Vec3) -> Option<Handle> {
+    use crate::mem::{read, write};
+    let me = game::player_ped()?;
+    unsafe {
+        let pd: usize = read(me + game::PED_PLAYER_DATA);
+        if pd < 0x10000 {
+            return None;
+        }
+        let desc: usize = read(pd + 4);
+        if desc < 0x10000 {
+            return None;
+        }
+        let saved: Vec<u32> = (0..0x78).step_by(4).map(|i| read::<u32>(desc + i)).collect();
+        let restore = || {
+            for (k, v) in saved.iter().enumerate() {
+                write::<u32>(desc + k * 4, *v);
+            }
+        };
+        if let Some(d) = app.cj_desc.as_ref().filter(|d| d.len() == 0x78 / 4) {
+            // exact outfit: write the whole description
+            for (k, v) in d.iter().enumerate() {
+                write::<u32>(desc + k * 4, *v);
+            }
+            Cmd::new(op::BUILD_PLAYER_MODEL).i(0).run();
+            let h = Cmd::new(op::CREATE_CHAR).i(game::PEDTYPE_CIVMALE).i(0).f(at.x).f(at.y).f(at.z).out(0).run().handle(0);
+            restore();
+            Cmd::new(op::BUILD_PLAYER_MODEL).i(0).run();
+            return ped_valid(Some(h)).map(|(h, _)| h);
+        }
+        for i in (0..0x70).step_by(4) {
+            write::<u32>(desc + i, 0);
+        }
+        for (p, t, m) in DEFAULT_CJ_CLOTHES {
+            Cmd::new(op::GIVE_PLAYER_CLOTHES_OUTSIDE_SHOP).i(0).s(t).s(m).i(p as i32).run();
+        }
+        for c in &app.clothes {
+            Cmd::new(op::GIVE_PLAYER_CLOTHES_OUTSIDE_SHOP).i(0).s(&c.texture).s(&c.model).i(c.body_part as i32).run();
+        }
+        if (0..0x70).step_by(4).all(|i| read::<u32>(desc + i) == 0) {
+            crate::log!("clothes desc did not change; not building clothed CJ");
+            restore();
+            return None;
+        }
+        Cmd::new(op::BUILD_PLAYER_MODEL).i(0).run();
+        let h = Cmd::new(op::CREATE_CHAR).i(game::PEDTYPE_CIVMALE).i(0).f(at.x).f(at.y).f(at.z).out(0).run().handle(0);
+        restore();
+        Cmd::new(op::BUILD_PLAYER_MODEL).i(0).run();
+        ped_valid(Some(h)).map(|(h, _)| h)
+    }
+}
+
+fn spawn_remote_ped(rp: &mut RemotePlayer, at: Vec3, can_build_cj: bool, local_is_cj: bool) {
+    if game::ped_slots_free() < 4 {
+        return; // pool full: try next frame rather than crash the game
+    }
+    let mut h = None;
+    rp.generic_cj = false;
+    let custom = rp.appearance.custom.as_deref().and_then(custom_model);
+    if let Some(m) = custom {
+        let c = Cmd::new(op::CREATE_CHAR).i(game::PEDTYPE_CIVMALE).i(m as i32).f(at.x).f(at.y).f(at.z).out(0).run().handle(0);
+        h = ped_valid(Some(c)).map(|(c, _)| c);
+    } else if rp.appearance.custom.is_some() {
+        crate::log!("{}: custom skin {:?} isn't installed here; using their base skin", rp.name, rp.appearance.custom);
+    }
+    if h.is_none() && rp.appearance.skin == CJ_SKIN {
+        if can_build_cj {
+            h = create_clothed_cj(&rp.appearance, at);
+            if h.is_some() {
+                crate::log!("{}: CJ built with {} clothing item(s)", rp.name, rp.appearance.clothes.len());
+            }
+        }
+        rp.generic_cj = h.is_none();
+    }
+    // Can't dress them right now (we're in a car, the menu is open...): a
+    // stand-in for a moment, rebuilt in their real outfit as soon as we can.
+    // (Cloning our own CJ showed them wearing *our* clothes.)
+    let _ = local_is_cj;
+    let model = if rp.appearance.skin == CJ_SKIN { CJ_STAND_IN } else { rp.appearance.skin };
+    let h = h.unwrap_or_else(|| {
+        game::load_model(model);
+        Cmd::new(op::CREATE_CHAR).i(game::PEDTYPE_CIVMALE).i(model as i32).f(at.x).f(at.y).f(at.z).out(0).run().handle(0)
+    });
+    if ped_valid(Some(h)).is_none() {
+        crate::log!("failed to create ped for {} (model {model})", rp.name);
+        return;
+    }
+    // Damage is owned by each player's own client; the stand-in is immune locally.
+    Cmd::new(op::SET_CHAR_PROOFS).i(h).b(true).b(true).b(true).b(true).b(true).run();
+    Cmd::new(op::SET_CHAR_HEADING).i(h).f(deg(rp.state.heading)).run();
+    let b = Cmd::new(op::ADD_BLIP_FOR_CHAR).i(h).out(0).run().handle(0);
+    Cmd::new(op::CHANGE_BLIP_COLOUR).i(b).i(PLAYER_BLIP_COLOUR).run();
+    rp.blip = Some(b);
+    remove_far_blip(rp);
+    rp.ped = Some(h);
+    rp.task_mode = 0;
+    rp.seat_task = None;
+    rp.crouched = false;
+    rp.weapon = 0;
+}
+
+fn warp_into(ped: Handle, car: Handle, seat: Seat) {
+    match seat {
+        Seat::Driver => Cmd::new(op::WARP_CHAR_INTO_CAR).i(ped).i(car).run(),
+        Seat::Passenger(i) => Cmd::new(op::WARP_CHAR_INTO_CAR_AS_PASSENGER).i(ped).i(car).i(i as i32).run(),
+    };
+}
+
+/// Where the local player's crosshair points: 40 m along the camera ray.
+fn camera_aim_point() -> Vec3 {
+    let c = Cmd::new(op::GET_ACTIVE_CAMERA_COORDINATES).out(0).out(1).out(2).run();
+    let p = Cmd::new(op::GET_ACTIVE_CAMERA_POINT_AT).out(0).out(1).out(2).run();
+    let cam = Vec3::new(c.float(0), c.float(1), c.float(2));
+    let d = Vec3::new(p.float(0), p.float(1), p.float(2)) - cam;
+    let len = d.length().max(0.001);
+    cam + d * (40.0 / len)
+}
+
+/// Mirror the remote player's weapon, aiming, shooting and melee on the
+/// stand-in. Guns fire real bullets locally (so they hit you here); melee
+/// swings play the fight animation and damage you if you're in reach.
+/// Returns true when combat owns the ped this frame.
+fn remote_combat(rp: &mut RemotePlayer, ped: Handle, pp: usize, my_pos: Vec3) -> bool {
+    let s = rp.state;
+    if s.weapon != rp.weapon {
+        if s.weapon == 0 {
+            Cmd::new(op::REMOVE_ALL_CHAR_WEAPONS).i(ped).run();
+        } else if let Some(m) = game::weapon_model(s.weapon) {
+            game::load_model(m);
+            Cmd::new(op::GIVE_WEAPON_TO_CHAR).i(ped).i(s.weapon as i32).i(9999).run();
+            Cmd::new(op::SET_CURRENT_CHAR_WEAPON).i(ped).i(s.weapon as i32).run();
+        }
+        rp.weapon = s.weapon;
+    }
+    let fresh_press = s.firing && !rp.was_firing;
+    rp.was_firing = s.firing;
+    let cur = unsafe { game::position(pp) };
+
+    if game::is_melee(s.weapon) {
+        // A swing on each press, and repeated while held (combo).
+        if s.firing && (fresh_press || rp.combat_time.elapsed() > Duration::from_millis(450)) {
+            if (s.pos - cur).length_2d() > 2.0 {
+                Cmd::new(op::SET_CHAR_COORDINATES).i(ped).f(s.pos.x).f(s.pos.y).f(s.pos.z - 1.0).run();
+            }
+            Cmd::new(op::SET_CHAR_HEADING).i(ped).f(deg(s.heading)).run();
+            rp.combo = (rp.combo + 1) % 3;
+            let anim = ["FightA_1", "FightA_2", "FightA_3"][rp.combo as usize];
+            Cmd::new(op::TASK_PLAY_ANIM).i(ped).s(anim).s("PED").f(8.0).b(false).b(false).b(false).b(false).i(-1).run();
+            rp.combat_time = Instant::now();
+            rp.task_mode = -1;
+            // In reach and in front of them => you get hit.
+            let (fx, fy) = dir_from_heading(s.heading);
+            let d = my_pos - s.pos;
+            let dist = d.length_2d();
+            if dist < 1.8 && d.z.abs() < 1.5 && (d.x * fx + d.y * fy) / dist.max(0.01) > 0.4 {
+                let dmg = match s.weapon {
+                    0 | 1 => 5,
+                    9 => 30,
+                    8 => 25,
+                    _ => 12,
+                };
+                if let Some(me) = game::player_ped() {
+                    let hp: f32 = unsafe { crate::mem::read(me + game::PED_HEALTH) };
+                    let pchar = game::player_char();
+                    Cmd::new(op::SET_CHAR_HEALTH).i(pchar).i((hp as i32 - dmg).max(0)).run();
+                }
+            }
+            return true;
+        }
+        return rp.combat_time.elapsed() < Duration::from_millis(400);
+    }
+
+    // Guns.
+    if s.aiming || s.firing {
+        if (s.pos - cur).length_2d() > 1.5 {
+            Cmd::new(op::SET_CHAR_COORDINATES).i(ped).f(s.pos.x).f(s.pos.y).f(s.pos.z - 1.0).run();
+        }
+        let op_code = if s.firing { op::TASK_SHOOT_AT_COORD } else { op::TASK_AIM_GUN_AT_COORD };
+        let mode = if s.firing { -3 } else { -2 };
+        if rp.task_mode != mode || rp.combat_time.elapsed() > Duration::from_millis(350) || s.aim.distance(rp.task_target) > 2.0 {
+            Cmd::new(op_code).i(ped).f(s.aim.x).f(s.aim.y).f(s.aim.z).i(1000).run();
+            rp.combat_time = Instant::now();
+            rp.task_mode = mode;
+            rp.task_target = s.aim;
+        }
+        return true;
+    }
+    if rp.task_mode < 0 {
+        Cmd::new(op::CLEAR_CHAR_TASKS).i(ped).run();
+        rp.task_mode = 0;
+    }
+    false
+}
+
+const PLAYER_BLIP_COLOUR: i32 = 6; // cyan
+
+fn remove_far_blip(rp: &mut RemotePlayer) {
+    if let Some((b, _, _)) = rp.far_blip.take() {
+        Cmd::new(op::REMOVE_BLIP).i(b).run();
+    }
+}
+
+/// Keep a map blip on players whose ped isn't streamed in (far away).
+fn update_far_blip(rp: &mut RemotePlayer) {
+    if rp.ped.is_some() {
+        remove_far_blip(rp);
+        return;
+    }
+    let pos = match rp.far_pos {
+        Some(p) => p,
+        None if rp.has_state => rp.state.pos,
+        None => return,
+    };
+    if let Some((_, at, t)) = rp.far_blip {
+        if at.distance(pos) < 10.0 || t.elapsed() < Duration::from_millis(900) {
+            return;
+        }
+    }
+    remove_far_blip(rp);
+    let b = Cmd::new(op::ADD_BLIP_FOR_COORD).f(pos.x).f(pos.y).f(pos.z).out(0).run().handle(0);
+    Cmd::new(op::CHANGE_BLIP_COLOUR).i(b).i(PLAYER_BLIP_COLOUR).run();
+    Cmd::new(op::CHANGE_BLIP_DISPLAY).i(b).i(2).run(); // radar/map only, no 3D marker
+    rp.far_blip = Some((b, pos, Instant::now()));
+}
+
+fn destroy_remote_ped(rp: &mut RemotePlayer) {
+    remove_far_blip(rp);
+    if let Some(b) = rp.blip.take() {
+        Cmd::new(op::REMOVE_BLIP).i(b).run();
+    }
+    if let Some((h, _)) = ped_valid(rp.ped.take()) {
+        Cmd::new(op::DELETE_CHAR).i(h).run();
+    }
+}
+
+/// Drive the stand-in ped with native locomotion tasks toward where the real
+/// player is (slightly extrapolated), so the game's own walk/run/sprint blend plays.
+fn steer_remote_ped(rp: &mut RemotePlayer, ped: Handle, pp: usize) {
+    let age = rp.state_time.elapsed().as_secs_f32().min(0.4);
+    let target = rp.state.pos + rp.state.vel * (age + 0.1);
+    let cur = unsafe { game::position(pp) };
+    let err = target - cur;
+    let dist = err.length_2d();
+
+    if dist > 8.0 || err.z.abs() > 5.0 {
+        Cmd::new(op::SET_CHAR_COORDINATES).i(ped).f(target.x).f(target.y).f(target.z - 1.0).run();
+        Cmd::new(op::SET_CHAR_HEADING).i(ped).f(deg(rp.state.heading)).run();
+        rp.task_mode = 0;
+        return;
+    }
+
+    if rp.state.crouched != rp.crouched {
+        Cmd::new(op::TASK_TOGGLE_DUCK).i(ped).b(rp.state.crouched).run();
+        rp.crouched = rp.state.crouched;
+    }
+
+    let mode = match rp.state.move_state {
+        MoveState::Still if dist < 0.7 => 0,
+        MoveState::Still | MoveState::Walk => game::MOVE_WALK,
+        MoveState::Run => game::MOVE_RUN,
+        MoveState::Sprint => game::MOVE_SPRINT,
+    };
+    if mode == 0 {
+        if rp.task_mode != 0 {
+            Cmd::new(op::CLEAR_CHAR_TASKS).i(ped).run();
+            rp.task_mode = 0;
+        }
+        let h = unsafe { game::heading(pp) };
+        if wrap_angle(rp.state.heading - h).abs() > 0.25 {
+            Cmd::new(op::SET_CHAR_HEADING).i(ped).f(deg(rp.state.heading)).run();
+        }
+        return;
+    }
+    // Aim past the target along the travel direction so the ped never
+    // decelerates between network updates.
+    let dir = if rp.state.vel.length_2d() > 0.3 { rp.state.vel * (1.0 / rp.state.vel.length_2d()) } else { err * (1.0 / dist.max(0.01)) };
+    let goal = target + Vec3::new(dir.x, dir.y, 0.0) * 2.0;
+    if mode != rp.task_mode || goal.distance(rp.task_target) > 1.0 || rp.task_time.elapsed() > Duration::from_millis(500) {
+        Cmd::new(op::TASK_GO_STRAIGHT_TO_COORD).i(ped).f(goal.x).f(goal.y).f(goal.z).i(mode).i(20000).run();
+        rp.task_target = goal;
+        rp.task_mode = mode;
+        rp.task_time = Instant::now();
+    }
+}
+
+fn spawn_vehicle(model: u16, colors: [u8; 2], pos: Vec3, heading: f32) -> Option<Handle> {
+    if !(400..=611).contains(&model) {
+        return None;
+    }
+    game::load_model(model);
+    let h = Cmd::new(op::CREATE_CAR).i(model as i32).f(pos.x).f(pos.y).f(pos.z).out(0).run().handle(0);
+    veh_valid(Some(h))?;
+    Cmd::new(op::SET_CAR_HEADING).i(h).f(deg(heading)).run();
+    Cmd::new(op::SET_CAR_COLOURS).i(h).i(colors[0] as i32).i(colors[1] as i32).run();
+    Some(h)
+}
+
+fn destroy_vehicle_local(v: &mut NetVehicle, players: &mut HashMap<PlayerId, RemotePlayer>) {
+    if !v.spawned_by_us {
+        // Not ours to delete (parked / mission car): just stop tracking it.
+        v.handle = None;
+        if let Some((n, _)) = ped_valid(v.npc.take()) {
+            Cmd::new(op::DELETE_CHAR).i(n).run();
+        }
+        return;
+    }
+    let Some((h, _)) = veh_valid(v.handle.take()) else {
+        v.npc = None;
+        return;
+    };
+    // Remove our stand-in peds from the car first so nothing dangles.
+    for rp in players.values_mut() {
+        if let Some((ph, _)) = ped_valid(rp.ped) {
+            if Cmd::new(op::IS_CHAR_IN_CAR).i(ph).i(h).run().cond {
+                destroy_remote_ped(rp);
+            }
+        }
+    }
+    if let Some((n, _)) = ped_valid(v.npc.take()) {
+        Cmd::new(op::DELETE_CHAR).i(n).run();
+    }
+    let pchar = game::player_char();
+    if !Cmd::new(op::IS_CHAR_IN_CAR).i(pchar).i(h).run().cond {
+        Cmd::new(op::DELETE_CAR).i(h).run();
+    }
+}
+
+/// Any vehicle within `r` metres of `p`.
+fn vehicle_within(p: Vec3, r: f32) -> bool {
+    let Some(pool) = (unsafe { game::Pool::vehicles() }) else { return false };
+    let near = unsafe { pool.iter().any(|v| game::position(v).distance(p) < r) };
+    near
+}
+
+/// No vehicle within `r` metres of `p` in our world.
+fn spot_clear(p: Vec3, r: f32) -> bool {
+    let Some(pool) = (unsafe { game::Pool::vehicles() }) else { return true };
+    let clear = unsafe { pool.iter().all(|v| game::position(v).distance(p) > r) };
+    clear
+}
+
+fn delete_net_ped(p: &mut NetPedLocal) {
+    if let Some((h, _)) = ped_valid(p.handle.take()) {
+        Cmd::new(op::DELETE_CHAR).i(h).run();
+    }
+}
+
+fn find_local_vehicle(model: u16, pos: Vec3, known: &HashMap<VehicleId, NetVehicle>) -> Option<Handle> {
+    let pool = unsafe { game::Pool::vehicles()? };
+    let found = unsafe {
+        pool.iter()
+            .filter(|&p| game::model(p) == model && game::position(p).distance(pos) < 4.0)
+            .filter_map(game::vehicle_handle)
+            .find(|h| !known.values().any(|v| v.handle == Some(*h)))
+    };
+    found
+}
+
+/// Server traffic: the NPC driver uses the game's native driving AI toward the
+/// next lane waypoint on the *server's planned route*, so it takes the same
+/// turns. Snapping only happens for big drift, and only out of the player's sight.
+/// Bring the local car in line with its replicated tuning. Non-blocking: if a
+/// part's model isn't streamed in yet it's requested and we try again next frame.
+unsafe fn apply_tuning(v: &mut NetVehicle, h: Handle, ptr: usize, data: &gamedata::TuningData) {
+    let want: Vec<u16> = v.tuning.parts.iter().flat_map(|&p| std::iter::once(p).chain(data.linked(p))).collect();
+    let (old_parts, old_t) = match &v.applied {
+        Some((ah, t, _)) if *ah == h => (t.parts.iter().flat_map(|&p| std::iter::once(p).chain(data.linked(p))).collect::<Vec<u16>>(), Some(t.clone())),
+        _ => (vec![], None),
+    };
+    let mut ready = true;
+    for &m in want.iter().filter(|m| !old_parts.contains(m)) {
+        if !Cmd::new(op::HAS_VEHICLE_MOD_LOADED).i(m as i32).run().cond {
+            Cmd::new(op::REQUEST_VEHICLE_MOD).i(m as i32).run();
+            ready = false;
+        }
+    }
+    if !ready {
+        return;
+    }
+    for &m in old_parts.iter().filter(|m| !want.contains(m)) {
+        Cmd::new(op::REMOVE_VEHICLE_MOD).i(h).i(m as i32).run();
+    }
+    for &m in want.iter().filter(|m| !old_parts.contains(m)) {
+        Cmd::new(op::ADD_VEHICLE_MOD).i(h).i(m as i32).out(0).run();
+        Cmd::new(op::MARK_VEHICLE_MOD_AS_NO_LONGER_NEEDED).i(m as i32).run();
+    }
+    let t = &v.tuning;
+    let paint_changed = old_t.as_ref().map(|o| o.paintjob) != Some(t.paintjob);
+    if paint_changed && (t.paintjob.is_some() || old_t.is_some()) {
+        Cmd::new(op::GIVE_VEHICLE_PAINTJOB).i(h).i(t.paintjob.map(|j| j as i32).unwrap_or(-1)).run();
+    }
+    let old_colors = match &v.applied {
+        Some((ah, _, c)) if *ah == h => Some(*c),
+        _ => None,
+    };
+    if old_colors != Some(v.colors) {
+        Cmd::new(op::SET_CAR_COLOURS).i(h).i(v.colors[0] as i32).i(v.colors[1] as i32).run();
+    }
+    if !v.traffic && old_t.as_ref().map(|o| o.armour) != Some(t.armour) && (t.armour || old_t.is_some()) {
+        let a = t.armour;
+        Cmd::new(op::SET_CAR_PROOFS).i(h).b(a).b(a).b(a).b(a).b(a).run();
+    }
+    if old_t.as_ref().map(|o| o.bulletproof_tyres) != Some(t.bulletproof_tyres) && (t.bulletproof_tyres || old_t.is_some()) {
+        Cmd::new(op::SET_CAN_BURST_CAR_TYRES).i(h).b(!t.bulletproof_tyres).run();
+    }
+    let _ = ptr;
+    crate::log!("tuning applied to car {h}: parts {:?} paint {:?} colours {:?}", want, t.paintjob, v.colors);
+    v.applied = Some((h, t.clone(), v.colors));
+}
+
+/// Engine and brake upgrades, applied by whoever drives (their physics is the
+/// one everyone else follows).
+unsafe fn tuning_physics(ptr: usize, t: &protocol::Tuning, dt: f32) {
+    if t.engine == 0 && t.brakes == 0 {
+        return;
+    }
+    let f = game::forward(ptr);
+    let vel = game::velocity(ptr);
+    let along = vel.x * f.x + vel.y * f.y + vel.z * f.z;
+    let gas = crate::mem::read::<f32>(ptr + game::VEH_GAS);
+    let brake = crate::mem::read::<f32>(ptr + game::VEH_BRAKE);
+    let mut dv = 0.0;
+    if t.engine > 0 && gas > 0.1 && along > -0.5 {
+        // +2.2 m/s^2 per stage, fading out toward a raised top speed
+        let top = 50.0 + t.engine as f32 * 9.0;
+        let fade = (1.0 - along / top).clamp(0.0, 1.0);
+        dv += t.engine as f32 * 2.2 * gas * fade * dt;
+    }
+    if t.brakes > 0 && brake > 0.1 && along > 1.0 {
+        dv -= (t.brakes as f32 * 4.0 * brake * dt).min(along - 0.5);
+    }
+    if dv != 0.0 {
+        game::set_velocity(ptr, vel + f * dv);
+    }
+}
+
+/// Aircraft, boats and trains: no coast assist.
+const NOT_ROAD_VEHICLES: &[u16] = &[
+    417, 425, 447, 469, 487, 488, 497, 548, 563, // helicopters
+    460, 476, 511, 512, 513, 519, 520, 553, 577, 592, 593, // planes
+    430, 446, 452, 453, 454, 472, 473, 484, 493, 595, // boats
+    449, 537, 538, 569, 570, 590, // trains / trams
+];
+
+/// The base game slows a car hard as soon as the accelerator is released
+/// (engine braking). While rolling with no pedal pressed, give most of that
+/// back so the car coasts. Slopes, crashes and real braking are untouched.
+unsafe fn coast_assist(ptr: usize, dt: f32) {
+    static PREV: std::sync::Mutex<Option<(usize, f32)>> = std::sync::Mutex::new(None);
+    let Ok(mut prev) = PREV.lock() else { return };
+    if NOT_ROAD_VEHICLES.contains(&game::model(ptr)) || dt < 0.001 {
+        *prev = None;
+        return;
+    }
+    let (_, f, up) = game::rotation(ptr);
+    let vel = game::velocity(ptr);
+    let mut along = vel.x * f.x + vel.y * f.y + vel.z * f.z;
+    let gas = crate::mem::read::<f32>(ptr + game::VEH_GAS);
+    let brake = crate::mem::read::<f32>(ptr + game::VEH_BRAKE);
+    let coasting = gas.abs() < 0.05 && brake < 0.05 && !game::handbrake(ptr) && along > 3.0 && up.z > 0.7;
+    if let Some((p, last)) = *prev {
+        if p == ptr && coasting {
+            let decel = (last - along) / dt; // m/s^2, positive = slowing
+            let slope = 9.81 * f.z; // uphill slows you down naturally
+            // leave ~0.7 m/s^2 of rolling drag; ignore crashes (huge decel)
+            let engine = decel - slope.max(0.0) - 0.7;
+            if engine > 0.0 && decel < 12.0 {
+                let add = (engine * 0.8).min(5.0) * dt;
+                game::set_velocity(ptr, vel + f * add);
+                along += add;
+            }
+        }
+    }
+    *prev = Some((ptr, along));
+}
+
+/// Point `dist` metres along the polyline (clamped to its end).
+fn walk_path(path: &[Vec3], mut dist: f32) -> Vec3 {
+    for w in path.windows(2) {
+        let seg = w[1] - w[0];
+        let len = seg.length();
+        if dist <= len && len > 1e-3 {
+            return w[0] + seg * (dist / len);
+        }
+        dist -= len;
+    }
+    *path.last().unwrap()
+}
+
+unsafe fn steer_traffic(v: &mut NetVehicle, h: Handle, ptr: usize, my_pos: Vec3) {
+    let age = v.target_time.elapsed().as_secs_f32().min(1.0);
+    let (dx, dy) = dir_from_heading(v.heading);
+    let dir = Vec3::new(dx, dy, 0.0);
+    let predicted = v.target.pos + dir * (v.speed * age);
+    let cur = game::position(ptr);
+    let err = (predicted - cur).length_2d();
+    let unseen = cur.distance(my_pos) > 90.0 && predicted.distance(my_pos) > 90.0;
+    // Upside down or on its side: put it back on its wheels (prevents the burn-out explosion).
+    let (_, _, up) = game::rotation(ptr);
+    if up.z < 0.3 {
+        let p = game::position(ptr);
+        Cmd::new(op::SET_CAR_COORDINATES).i(h).f(p.x).f(p.y).f(p.z + 1.0).run();
+        Cmd::new(op::SET_CAR_HEADING).i(h).f(deg(v.heading)).run();
+        return;
+    }
+    let _ = predicted;
+    let mut path: Vec<Vec3> = Vec::with_capacity(v.waypoints.len() + 1);
+    path.push(v.target.pos);
+    path.extend(v.waypoints.iter().copied());
+    let goal = walk_path(&path, v.speed * age);
+    let look = walk_path(&path, v.speed * age + (v.speed * 0.8).max(5.0));
+    let goal_err = (goal - cur).length_2d();
+    // Knocked well off its road (crash, shoved, physics glitch): put it back
+    // on the road rather than dragging it sideways through everything.
+    if (goal_err > 30.0 || (goal_err > 12.0 && unseen)) && spot_clear(goal, 5.5) {
+        let d = Vec3::new(look.x - goal.x, look.y - goal.y, 0.0);
+        let d = if d.length_2d() > 0.5 { d.normalized() } else { dir };
+        Cmd::new(op::SET_CAR_COORDINATES).i(h).f(goal.x).f(goal.y).f(goal.z).run();
+        Cmd::new(op::SET_CAR_HEADING).i(h).f(deg(protocol::heading_from_dir(d.x, d.y))).run();
+        game::set_velocity(ptr, d * v.speed);
+        v.ai_time = Instant::now() - Duration::from_secs(10);
+        return;
+    }
+    let _ = err;
+    // Follow the server's road path directly (the game's own AI cut corners,
+    // left the road and picked its own turns). The car stays a physics object,
+    // so it still collides, bumps and can be shot or jacked.
+    game::set_status(ptr, game::STATUS_PLAYER_REMOTE);
+    let mut fwd2 = Vec3::new(look.x - cur.x, look.y - cur.y, 0.0);
+    if fwd2.length_2d() < 0.5 || v.speed < 0.3 {
+        fwd2 = dir;
+    }
+    let fwd2 = fwd2.normalized();
+    // Velocity: path speed plus a pull toward the server position (horizontal only;
+    // gravity and suspension keep their own vertical motion).
+    let mut pull = Vec3::new(goal.x - cur.x, goal.y - cur.y, 0.0) * 1.5;
+    let l = pull.length_2d();
+    if l > 8.0 {
+        pull = pull * (8.0 / l);
+    }
+    let vz = game::velocity(ptr).z;
+    let hv = fwd2 * v.speed + pull;
+    game::set_velocity(ptr, Vec3::new(hv.x, hv.y, vz));
+    // Turn toward the road smoothly, keeping the car's own pitch/roll.
+    let (_, cf, cu) = game::rotation(ptr);
+    let cf2 = Vec3::new(cf.x, cf.y, 0.0).normalized();
+    let blend = (cf2 + (fwd2 - cf2) * 0.2).normalized();
+    let f = Vec3::new(blend.x, blend.y, cf.z).normalized();
+    let r = f.cross(cu).normalized();
+    let u = r.cross(f).normalized();
+    game::set_rotation(ptr, r, f, u);
+    game::set_turn_speed(ptr, Vec3::ZERO);
+    // Wheels and lights to match.
+    let side = cf2.x * fwd2.y - cf2.y * fwd2.x;
+    crate::mem::write::<f32>(ptr + game::VEH_STEER, (side * 1.5).clamp(-0.6, 0.6));
+    crate::mem::write::<f32>(ptr + game::VEH_GAS, if v.speed > 0.3 { 0.3 } else { 0.0 });
+    crate::mem::write::<f32>(ptr + game::VEH_BRAKE, if v.speed < 0.3 { 1.0 } else { 0.0 });
+    game::set_drive_flags(ptr, false);
+}
+
+/// Player-driven car on someone else's machine.
+unsafe fn steer_remote_vehicle(v: &mut NetVehicle, h: Handle, ptr: usize) {
+    let t = v.target;
+    // Remote-controlled: no local AI braking against us; the driver's real
+    // inputs turn the wheels and light the brake lamps.
+    game::set_status(ptr, game::STATUS_PLAYER_REMOTE);
+    crate::mem::write::<f32>(ptr + game::VEH_STEER, t.steer);
+    crate::mem::write::<f32>(ptr + game::VEH_GAS, t.gas);
+    crate::mem::write::<f32>(ptr + game::VEH_BRAKE, t.brake);
+    game::set_drive_flags(ptr, t.handbrake);
+
+    let age = v.target_time.elapsed().as_secs_f32().min(0.35);
+    let predicted = t.pos + t.vel * age;
+    let cur = game::position(ptr);
+    let err = predicted - cur;
+    if err.length() > 25.0 {
+        Cmd::new(op::SET_CAR_COORDINATES).i(h).f(predicted.x).f(predicted.y).f(predicted.z).run();
+        game::set_rotation(ptr, t.right, t.forward, t.up);
+        game::set_velocity(ptr, t.vel);
+        v.new_rotation = false;
+        return;
+    }
+    // Ease the rotation toward the driver's instead of snapping on every packet.
+    let (cr, cf, cu) = game::rotation(ptr);
+    let _ = cr;
+    let a = 0.25;
+    let f = (cf + (t.forward - cf) * a).normalized();
+    let u0 = (cu + (t.up - cu) * a).normalized();
+    let r = f.cross(u0).normalized();
+    let u = r.cross(f).normalized();
+    game::set_rotation(ptr, r, f, u);
+    game::set_turn_speed(ptr, t.turn);
+    v.new_rotation = false;
+    // Gentle position correction on top of the driver's velocity.
+    let mut corr = err * 2.5;
+    let l = corr.length();
+    if l > 10.0 {
+        corr = corr * (10.0 / l);
+    }
+    game::set_velocity(ptr, t.vel + corr);
+}

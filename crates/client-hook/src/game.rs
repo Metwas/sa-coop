@@ -1,0 +1,593 @@
+//! gta_sa.exe **1.0 US** addresses, entity accessors and a script-command
+//! executor. Everything the client does to the world goes through either the
+//! game's own SCM opcodes (spawning, tasks, clothes) or well-known struct
+//! offsets (positions, velocities, matrices).
+
+use crate::mem::{read, write};
+use protocol::Vec3;
+use std::ffi::CString;
+
+// ---- version check ---------------------------------------------------------
+/// 1.0 US has 0x94BF at this address (same check plugin-sdk / SA-MP use).
+pub const VERSION_CHECK_ADDR: usize = 0x0082_457C;
+pub const VERSION_CHECK_VALUE: u32 = 0x94BF;
+
+// ---- hooks -----------------------------------------------------------------
+/// `call CGame::Process` inside Idle(), runs once per frame on the game thread.
+pub const CALL_GAME_PROCESS: usize = 0x0053_E981;
+/// `CPad::UpdatePads()`, detoured so we can swallow the native enter-vehicle
+/// button while on foot (our F tap/hold system replaces it).
+pub const FN_UPDATE_PADS: usize = 0x0054_1DD0;
+/// `CRunningScript::ProcessOneCommand()`, thiscall.
+pub const FN_PROCESS_ONE_COMMAND: usize = 0x0046_9EB0;
+/// `CHud::SetHelpMessage(const char*, bool quick, bool permanent, bool brief)`.
+pub const FN_SET_HELP_MESSAGE: usize = 0x0058_8BE0;
+/// CdStreamSync(channel) jump stub; the real body (relocated by this exe) is at
+/// 0x156CD80. Its wait has a lost-wake-up race that deadlocks the game.
+pub const CD_STREAM_SYNC_STUB: usize = 0x0040_6460;
+/// CFileMgr::OpenFile(name, mode) is a `jmp fopen` stub; ms_path holds the
+/// directory CFileMgr::SetDir last switched to (with trailing backslash).
+pub const FILEMGR_OPEN_STUB: usize = 0x0053_8900;
+pub const CRT_FOPEN: usize = 0x0082_32D8;
+pub const FILEMGR_PATH: usize = 0x00B7_1A60;
+pub const FILEMGR_ROOT: usize = 0x00B7_1AE0;
+pub const CD_STREAM_SYNC_BODY: usize = 0x0156_CD80;
+/// gbCdStreamThreaded (nonzero on PC) and gpCdStreamInfo (array of 0x30-byte channels)
+pub const CD_STREAM_THREADED: usize = 0x008E_3FE4;
+pub const CD_STREAM_INFO: usize = 0x008E_3FFC;
+
+// ---- globals ---------------------------------------------------------------
+/// CWorld::Players[0].m_pPed
+pub const PLAYER_PED: usize = 0x00B7_CD98;
+pub const PED_POOL: usize = 0x00B7_4490;
+pub const VEHICLE_POOL: usize = 0x00B7_4494;
+/// CPad::Pads[0]
+pub const PAD0: usize = 0x00B7_3458;
+pub const TIMER_USER_PAUSE: usize = 0x00B7_CB48;
+pub const TIMER_CODE_PAUSE: usize = 0x00B7_CB49;
+/// FrontEndMenuManager.m_bMenuActive
+pub const MENU_ACTIVE: usize = 0x00BA_67A4;
+
+// ---- struct offsets --------------------------------------------------------
+pub const ENT_PLACEMENT_POS: usize = 0x04; // CSimpleTransform pos (when no matrix)
+pub const ENT_MATRIX: usize = 0x14; // CMatrixLink*
+pub const ENT_MODEL: usize = 0x22; // u16
+pub const PHYS_MOVE_SPEED: usize = 0x44; // CVector, units per 1/50 s
+pub const PHYS_TURN_SPEED: usize = 0x50;
+pub const PED_HEALTH: usize = 0x540;
+pub const PED_ARMOR: usize = 0x548;
+pub const VEH_COLOR1: usize = 0x434;
+/// dirt level, 0 (clean) .. 15
+pub const VEH_DIRT: usize = 0x4B0;
+pub const VEH_COLOR2: usize = 0x435;
+pub const VEH_HEALTH: usize = 0x4C0;
+pub const MAT_RIGHT: usize = 0x00;
+pub const MAT_FORWARD: usize = 0x10;
+pub const MAT_UP: usize = 0x20;
+pub const MAT_POS: usize = 0x30;
+pub const PED_SIZE: usize = 0x7C4;
+pub const VEHICLE_SIZE: usize = 0xA18;
+/// CControllerState is 24 x i16; ButtonTriangle (enter/exit vehicle) is #15.
+pub const PAD_NEW_TRIANGLE: usize = 0x1E;
+pub const PAD_OLD_TRIANGLE: usize = 0x30 + 0x1E;
+
+/// Game physics runs in 1/50 s steps; move speeds are per step.
+pub const SPEED_SCALE: f32 = 50.0;
+
+pub type Handle = i32;
+
+// ---- pools -----------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+pub struct Pool {
+    objects: usize,
+    flags: usize,
+    size: i32,
+    stride: usize,
+}
+
+impl Pool {
+    pub unsafe fn peds() -> Option<Pool> {
+        Self::at(PED_POOL, PED_SIZE)
+    }
+    pub unsafe fn vehicles() -> Option<Pool> {
+        Self::at(VEHICLE_POOL, VEHICLE_SIZE)
+    }
+    unsafe fn at(global: usize, stride: usize) -> Option<Pool> {
+        let p = read::<usize>(global);
+        if p == 0 {
+            return None;
+        }
+        Some(Pool { objects: read(p), flags: read(p + 4), size: read(p + 8), stride })
+    }
+    pub unsafe fn get(&self, handle: Handle) -> Option<usize> {
+        if handle <= 0 {
+            return None;
+        }
+        let idx = (handle >> 8) as i32;
+        if idx >= self.size {
+            return None;
+        }
+        let f = read::<u8>(self.flags + idx as usize);
+        if f & 0x80 != 0 || f != (handle & 0xFF) as u8 {
+            return None;
+        }
+        Some(self.objects + idx as usize * self.stride)
+    }
+    pub unsafe fn handle_of(&self, ptr: usize) -> Option<Handle> {
+        if ptr < self.objects {
+            return None;
+        }
+        let idx = (ptr - self.objects) / self.stride;
+        if idx as i32 >= self.size || (ptr - self.objects) % self.stride != 0 {
+            return None;
+        }
+        let f = read::<u8>(self.flags + idx);
+        (f & 0x80 == 0).then_some(((idx as i32) << 8) | f as i32)
+    }
+    /// Unused slots (the game crashes if a script creates into a full pool).
+    pub unsafe fn free_slots(&self) -> i32 {
+        (0..self.size.max(0) as usize).filter(|&i| read::<u8>(self.flags + i) & 0x80 != 0).count() as i32
+    }
+    /// All live objects.
+    pub unsafe fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.size.max(0) as usize).filter(move |&i| read::<u8>(self.flags + i) & 0x80 == 0).map(move |i| self.objects + i * self.stride)
+    }
+}
+
+pub fn ped_ptr(h: Handle) -> Option<usize> {
+    unsafe { Pool::peds()?.get(h) }
+}
+pub fn vehicle_ptr(h: Handle) -> Option<usize> {
+    unsafe { Pool::vehicles()?.get(h) }
+}
+pub fn vehicle_handle(ptr: usize) -> Option<Handle> {
+    unsafe { Pool::vehicles()?.handle_of(ptr) }
+}
+
+// ---- entity access ---------------------------------------------------------
+
+pub unsafe fn read_vec(addr: usize) -> Vec3 {
+    Vec3::new(read(addr), read(addr + 4), read(addr + 8))
+}
+pub unsafe fn write_vec(addr: usize, v: Vec3) {
+    write(addr, v.x);
+    write(addr + 4, v.y);
+    write(addr + 8, v.z);
+}
+
+pub unsafe fn matrix(ent: usize) -> usize {
+    read::<usize>(ent + ENT_MATRIX)
+}
+
+pub unsafe fn position(ent: usize) -> Vec3 {
+    let m = matrix(ent);
+    if m != 0 {
+        read_vec(m + MAT_POS)
+    } else {
+        read_vec(ent + ENT_PLACEMENT_POS)
+    }
+}
+
+pub unsafe fn forward(ent: usize) -> Vec3 {
+    let m = matrix(ent);
+    if m != 0 { read_vec(m + MAT_FORWARD) } else { Vec3::new(0.0, 1.0, 0.0) }
+}
+
+pub unsafe fn heading(ent: usize) -> f32 {
+    let f = forward(ent);
+    protocol::heading_from_dir(f.x, f.y)
+}
+
+/// Velocity in m/s.
+pub unsafe fn velocity(ent: usize) -> Vec3 {
+    read_vec(ent + PHYS_MOVE_SPEED) * SPEED_SCALE
+}
+pub unsafe fn set_velocity(ent: usize, v: Vec3) {
+    write_vec(ent + PHYS_MOVE_SPEED, v * (1.0 / SPEED_SCALE));
+}
+pub unsafe fn turn_speed(ent: usize) -> Vec3 {
+    read_vec(ent + PHYS_TURN_SPEED) * SPEED_SCALE
+}
+pub unsafe fn set_turn_speed(ent: usize, v: Vec3) {
+    write_vec(ent + PHYS_TURN_SPEED, v * (1.0 / SPEED_SCALE));
+}
+pub unsafe fn model(ent: usize) -> u16 {
+    read(ent + ENT_MODEL)
+}
+
+/// Rotation rows (right, forward, up).
+pub unsafe fn rotation(ent: usize) -> (Vec3, Vec3, Vec3) {
+    let m = matrix(ent);
+    if m == 0 {
+        return (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    }
+    (read_vec(m + MAT_RIGHT), read_vec(m + MAT_FORWARD), read_vec(m + MAT_UP))
+}
+pub unsafe fn set_rotation(ent: usize, r: Vec3, f: Vec3, u: Vec3) {
+    let m = matrix(ent);
+    if m != 0 {
+        write_vec(m + MAT_RIGHT, r);
+        write_vec(m + MAT_FORWARD, f);
+        write_vec(m + MAT_UP, u);
+    }
+}
+
+pub fn player_ped() -> Option<usize> {
+    let p = unsafe { read::<usize>(PLAYER_PED) };
+    (p != 0).then_some(p)
+}
+
+pub fn game_paused() -> bool {
+    unsafe { read::<u8>(TIMER_USER_PAUSE) != 0 || read::<u8>(TIMER_CODE_PAUSE) != 0 || read::<u8>(MENU_ACTIVE) != 0 }
+}
+
+pub fn help_message(text: &str) {
+    let clean: String = text.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c } else { ' ' }).take(200).collect();
+    let Ok(c) = CString::new(clean) else { return };
+    unsafe {
+        let f: extern "C" fn(*const u8, u8, u8, u8) = std::mem::transmute(FN_SET_HELP_MESSAGE);
+        f(c.as_ptr() as *const u8, 0, 0, 0);
+    }
+}
+
+pub const PAD_AIM: usize = 0x0C; // RightShoulder1
+/// CPed weapon slots (CWeapon, 0x1C bytes each) and the active slot index.
+pub const PED_WEAPONS: usize = 0x5A0;
+pub const PED_ACTIVE_SLOT: usize = 0x718;
+/// CWeapon: +4 state (1 = firing), +8 ammo in clip, +0xC total ammo
+pub unsafe fn active_weapon(ped: usize) -> (u32, u32, u32) {
+    let slot = (read::<u8>(ped + PED_ACTIVE_SLOT) as usize).min(12);
+    let w = ped + PED_WEAPONS + slot * 0x1C;
+    (read::<u32>(w + 4), read::<u32>(w + 8), read::<u32>(w + 0xC))
+}
+pub const PAD_FIRE: usize = 0x22; // ButtonCircle
+/// CVehicle::m_nCreatedBy: 1 random traffic, 2 mission, 3 parked, 4 permanent
+pub const VEH_CREATED_BY: usize = 0x4A4;
+pub const VEH_DRIVER: usize = 0x460;
+/// driver inputs (floats): steering angle, throttle, brake
+pub const VEH_STEER: usize = 0x494;
+pub const VEH_GAS: usize = 0x49C;
+pub const VEH_BRAKE: usize = 0x4A0;
+/// CEntity type (low 3 bits) / status (high 5 bits)
+pub const ENT_TYPE_STATUS: usize = 0x36;
+/// STATUS_PLAYER_REMOTE: physics on, AI and local input off; uses the stored inputs.
+pub const STATUS_PLAYER_REMOTE: u8 = 10;
+
+/// CVehicle flags byte: bit 4 engine on, bit 5 handbrake on.
+pub const VEH_FLAGS: usize = 0x428;
+pub const STATUS_ABANDONED: u8 = 4;
+
+pub unsafe fn status(ent: usize) -> u8 {
+    read::<u8>(ent + ENT_TYPE_STATUS) >> 3
+}
+pub unsafe fn handbrake(veh: usize) -> bool {
+    read::<u8>(veh + VEH_FLAGS) & 0x20 != 0
+}
+/// Engine on, handbrake as given. Nothing in the game clears the handbrake of
+/// a remote-controlled car, so it must be written every frame.
+pub unsafe fn set_drive_flags(veh: usize, handbrake: bool) {
+    let b = read::<u8>(veh + VEH_FLAGS) | 0x10;
+    write::<u8>(veh + VEH_FLAGS, if handbrake { b | 0x20 } else { b & !0x20 });
+}
+
+pub unsafe fn set_status(ent: usize, status: u8) {
+    let b = read::<u8>(ent + ENT_TYPE_STATUS);
+    write::<u8>(ent + ENT_TYPE_STATUS, (b & 0x07) | (status << 3));
+}
+/// CPed::m_nCreatedBy: 1 random, 2 mission (same scheme as vehicles)
+pub const PED_CREATED_BY: usize = 0x484;
+/// CPlayerPed::m_pPlayerData; +0x4 = CPedClothesDesc* (0x78 bytes: 0x70 of
+/// model/texture keys, then fat and muscle floats). Verified in CClothes::RebuildPlayer (0x5A82C0).
+pub const PED_PLAYER_DATA: usize = 0x480;
+pub const VEH_PASSENGERS: usize = 0x464; // 8 x CPed*
+
+pub fn ped_handle(ptr: usize) -> Option<Handle> {
+    unsafe { Pool::peds()?.handle_of(ptr) }
+}
+
+/// Weapon type -> world model id (needed loaded before giving the weapon).
+pub fn weapon_model(ty: u8) -> Option<u16> {
+    Some(match ty {
+        1 => 331, 2 => 333, 3 => 334, 4 => 335, 5 => 336, 6 => 337, 7 => 338, 8 => 339, 9 => 341,
+        10 => 321, 11 => 322, 12 => 323, 13 => 324, 14 => 325, 15 => 326, 16 => 342, 17 => 343, 18 => 344,
+        22 => 346, 23 => 347, 24 => 348, 25 => 349, 26 => 350, 27 => 351, 28 => 352, 29 => 353, 30 => 355,
+        31 => 356, 32 => 372, 33 => 357, 34 => 358, 35 => 359, 36 => 360, 37 => 361, 38 => 362, 39 => 363,
+        40 => 364, 41 => 365, 42 => 366, 43 => 367, 44 => 368, 45 => 369, 46 => 371,
+        _ => return None,
+    })
+}
+
+pub fn is_melee(ty: u8) -> bool {
+    ty <= 15
+}
+
+/// Show `text` in the help box and keep it there (mod menu). Re-sending the
+/// same text is cheap: the game ignores an unchanged message.
+/// Ordinary (non-sticky) help message, e.g. power notifications.
+pub fn help_quick(text: &str) {
+    let clean: String = text.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c } else { ' ' }).take(395).collect();
+    let Ok(c) = CString::new(clean) else { return };
+    unsafe {
+        let f: extern "C" fn(*const u8, u8, u8, u8) = std::mem::transmute(FN_SET_HELP_MESSAGE);
+        f(c.as_ptr() as *const u8, 1, 0, 0);
+    }
+}
+
+pub fn help_box(text: &str) {
+    let clean: String = text.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c } else { ' ' }).take(395).collect();
+    let Ok(c) = CString::new(clean) else { return };
+    unsafe {
+        let f: extern "C" fn(*const u8, u8, u8, u8) = std::mem::transmute(FN_SET_HELP_MESSAGE);
+        f(c.as_ptr() as *const u8, 1, 1, 0);
+    }
+}
+
+/// Remove any help-box text.
+pub fn clear_help() {
+    unsafe {
+        let f: extern "C" fn(*const u8, u8, u8, u8) = std::mem::transmute(FN_SET_HELP_MESSAGE);
+        f(std::ptr::null(), 0, 0, 0);
+    }
+}
+
+/// Zero this frame's player input (controller state is 0x30 bytes).
+pub unsafe fn freeze_player_input() {
+    for i in (0..0x30).step_by(2) {
+        write::<i16>(PAD0 + i, 0);
+    }
+}
+
+/// Clear the enter/exit vehicle button so the native "F = enter as driver /
+/// jack" logic never fires while on foot.
+pub unsafe fn swallow_enter_button() {
+    write::<i16>(PAD0 + PAD_NEW_TRIANGLE, 0);
+    write::<i16>(PAD0 + PAD_OLD_TRIANGLE, 0);
+}
+
+// ---- script commands ---------------------------------------------------------
+
+/// Builder for one SCM instruction, executed immediately via a scratch
+/// CRunningScript (the same technique CLEO and plugin-sdk use).
+pub struct Cmd {
+    code: Vec<u8>,
+}
+
+/// Result of running a command: condition flag + local variables (for outputs).
+pub struct CmdResult {
+    pub cond: bool,
+    pub vars: [i32; 32],
+}
+
+impl CmdResult {
+    pub fn handle(&self, var: usize) -> Handle {
+        self.vars[var]
+    }
+    pub fn float(&self, var: usize) -> f32 {
+        f32::from_bits(self.vars[var] as u32)
+    }
+}
+
+const RS_SIZE: usize = 0x100;
+const RS_NAME: usize = 0x08;
+const RS_BASE_IP: usize = 0x10;
+const RS_CUR_IP: usize = 0x14;
+const RS_LOCALS: usize = 0x3C;
+const RS_ACTIVE: usize = 0xC4;
+const RS_COND: usize = 0xC5;
+
+impl Cmd {
+    pub fn new(opcode: u16) -> Cmd {
+        Cmd { code: opcode.to_le_bytes().to_vec() }
+    }
+    pub fn i(mut self, v: i32) -> Cmd {
+        self.code.push(0x01);
+        self.code.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    pub fn f(mut self, v: f32) -> Cmd {
+        self.code.push(0x06);
+        self.code.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    pub fn b(self, v: bool) -> Cmd {
+        self.i(v as i32)
+    }
+    /// Output into local variable `idx` (read back from `CmdResult::vars`).
+    pub fn out(mut self, idx: u16) -> Cmd {
+        self.code.push(0x03);
+        self.code.extend_from_slice(&idx.to_le_bytes());
+        self
+    }
+    /// Variable-length string literal (type 0x0E).
+    pub fn s(mut self, v: &str) -> Cmd {
+        let bytes: Vec<u8> = v.bytes().take(255).collect();
+        self.code.push(0x0E);
+        self.code.push(bytes.len() as u8);
+        self.code.extend_from_slice(&bytes);
+        self
+    }
+    pub fn run(mut self) -> CmdResult {
+        // Padding so a mis-sized read never runs off the buffer.
+        self.code.extend_from_slice(&[0u8; 16]);
+        let mut rs = [0u8; RS_SIZE];
+        rs[RS_NAME..RS_NAME + 5].copy_from_slice(b"coop\0");
+        let ip = self.code.as_ptr() as usize as u32;
+        rs[RS_BASE_IP..RS_BASE_IP + 4].copy_from_slice(&ip.to_le_bytes());
+        rs[RS_CUR_IP..RS_CUR_IP + 4].copy_from_slice(&ip.to_le_bytes());
+        rs[RS_ACTIVE] = 1;
+        unsafe {
+            let f: unsafe extern "thiscall" fn(*mut u8) -> i8 = std::mem::transmute(FN_PROCESS_ONE_COMMAND);
+            f(rs.as_mut_ptr());
+        }
+        let mut vars = [0i32; 32];
+        for (i, v) in vars.iter_mut().enumerate() {
+            let o = RS_LOCALS + i * 4;
+            *v = i32::from_le_bytes(rs[o..o + 4].try_into().unwrap());
+        }
+        CmdResult { cond: rs[RS_COND] != 0, vars }
+    }
+}
+
+// Opcodes used (names as in Sanny Builder's SA opcode database).
+pub mod op {
+    pub const SET_CHAR_COORDINATES: u16 = 0x00A1;
+    pub const CREATE_CHAR: u16 = 0x009A;
+    pub const DELETE_CHAR: u16 = 0x009B;
+    pub const CREATE_CAR: u16 = 0x00A5;
+    pub const DELETE_CAR: u16 = 0x00A6;
+    pub const SET_CAR_COORDINATES: u16 = 0x00AB;
+    pub const CAR_GOTO_COORDINATES: u16 = 0x00A7;
+    pub const SET_CAR_CRUISE_SPEED: u16 = 0x00AD;
+    pub const SET_CAR_DRIVING_STYLE: u16 = 0x00AE;
+    pub const IS_CHAR_IN_CAR: u16 = 0x00DB;
+    pub const IS_CHAR_IN_ANY_CAR: u16 = 0x00DF;
+    pub const ADD_SCORE: u16 = 0x0109;
+    pub const CREATE_CHAR_INSIDE_CAR: u16 = 0x0129;
+    pub const REMOVE_BLIP: u16 = 0x0164;
+    pub const CHANGE_BLIP_COLOUR: u16 = 0x0165;
+    pub const CHANGE_BLIP_DISPLAY: u16 = 0x018B;
+    pub const SET_CHAR_HEADING: u16 = 0x0173;
+    pub const SET_CAR_HEADING: u16 = 0x0175;
+    pub const ADD_BLIP_FOR_CHAR: u16 = 0x0187;
+    pub const ADD_BLIP_FOR_COORD: u16 = 0x018A;
+    pub const GET_MAXIMUM_NUMBER_OF_PASSENGERS: u16 = 0x01EA;
+    pub const SET_CAR_DENSITY_MULTIPLIER: u16 = 0x01EB;
+    pub const SET_MAX_WANTED_LEVEL: u16 = 0x01F0;
+    pub const GET_PLAYER_CHAR: u16 = 0x01F5;
+    pub const SET_CAR_COLOURS: u16 = 0x0229;
+    pub const REQUEST_MODEL: u16 = 0x0247;
+    pub const HAS_MODEL_LOADED: u16 = 0x0248;
+    pub const SET_CHAR_PROOFS: u16 = 0x02AB;
+    pub const GIVE_WEAPON_TO_CHAR: u16 = 0x01B2;
+    pub const SET_PED_DENSITY_MULTIPLIER: u16 = 0x03DE;
+    pub const MARK_MODEL_AS_NO_LONGER_NEEDED: u16 = 0x0249;
+    pub const IS_CHAR_DEAD: u16 = 0x0118;
+    pub const SET_CAR_PROOFS: u16 = 0x02AC;
+    pub const SET_CURRENT_CHAR_WEAPON: u16 = 0x01B9;
+    pub const GET_CURRENT_CHAR_WEAPON: u16 = 0x0470;
+    pub const TASK_PLAY_ANIM: u16 = 0x0605;
+    pub const TASK_AIM_GUN_AT_COORD: u16 = 0x0667;
+    pub const TASK_SHOOT_AT_COORD: u16 = 0x0668;
+    pub const GET_ACTIVE_CAMERA_COORDINATES: u16 = 0x068D;
+    pub const GET_ACTIVE_CAMERA_POINT_AT: u16 = 0x068E;
+    pub const REMOVE_ALL_CHAR_WEAPONS: u16 = 0x048F;
+    pub const SET_CHAR_HEALTH: u16 = 0x0223;
+    pub const ADD_ARMOUR_TO_CHAR: u16 = 0x035F;
+    pub const SET_CAR_HEALTH: u16 = 0x0224;
+    pub const FIX_CAR: u16 = 0x0A30;
+    pub const GET_PLAYER_GROUP: u16 = 0x07AF;
+    pub const SET_GROUP_MEMBER: u16 = 0x0631;
+    pub const SET_TIME_OF_DAY: u16 = 0x00C0;
+    pub const FORCE_WEATHER_NOW: u16 = 0x01B5;
+    pub const WARP_CHAR_INTO_CAR: u16 = 0x036A;
+    pub const WARP_CHAR_FROM_CAR_TO_COORD: u16 = 0x0362;
+    pub const LOAD_ALL_MODELS_NOW: u16 = 0x038B;
+    pub const ADD_SPHERE: u16 = 0x03BC;
+    pub const REMOVE_SPHERE: u16 = 0x03BD;
+    pub const STORE_CAR_CHAR_IS_IN_NO_SAVE: u16 = 0x03C0;
+    pub const WARP_CHAR_INTO_CAR_AS_PASSENGER: u16 = 0x0430;
+    pub const TASK_TOGGLE_DUCK: u16 = 0x04EB;
+    pub const IS_CHAR_DUCKING: u16 = 0x0597;
+    pub const TASK_ENTER_CAR_AS_PASSENGER: u16 = 0x05CA;
+    pub const TASK_ENTER_CAR_AS_DRIVER: u16 = 0x05CB;
+    pub const TASK_GO_STRAIGHT_TO_COORD: u16 = 0x05D3;
+    pub const TASK_LEAVE_ANY_CAR: u16 = 0x0633;
+    pub const CLEAR_CHAR_TASKS: u16 = 0x0687;
+    pub const BUILD_PLAYER_MODEL: u16 = 0x070D;
+    pub const GIVE_PLAYER_CLOTHES_OUTSIDE_SHOP: u16 = 0x087B;
+    pub const SET_PLAYER_MODEL: u16 = 0x09C7;
+    pub const SET_CAN_BURST_CAR_TYRES: u16 = 0x053F;
+    pub const DRAW_CORONA: u16 = 0x024F;
+    pub const ADD_EXPLOSION: u16 = 0x020C;
+    pub const IS_LINE_OF_SIGHT_CLEAR: u16 = 0x06BD;
+    pub const GET_GROUND_Z_FOR_3D_COORD: u16 = 0x02CE;
+    pub const LOAD_SPECIAL_CHARACTER: u16 = 0x023C;
+    pub const HAS_SPECIAL_CHARACTER_LOADED: u16 = 0x023D;
+    pub const ADD_VEHICLE_MOD: u16 = 0x06E7;
+    pub const REMOVE_VEHICLE_MOD: u16 = 0x06E8;
+    pub const REQUEST_VEHICLE_MOD: u16 = 0x06E9;
+    pub const HAS_VEHICLE_MOD_LOADED: u16 = 0x06EA;
+    pub const MARK_VEHICLE_MOD_AS_NO_LONGER_NEEDED: u16 = 0x06EB;
+    pub const GET_NUM_AVAILABLE_PAINTJOBS: u16 = 0x06EC;
+    pub const GIVE_VEHICLE_PAINTJOB: u16 = 0x06ED;
+}
+
+/// ped type for remote players / traffic drivers (CIVMALE).
+pub const PEDTYPE_CIVMALE: i32 = 4;
+/// `TASK_GO_STRAIGHT_TO_COORD` move modes.
+pub const MOVE_WALK: i32 = 4;
+pub const MOVE_RUN: i32 = 6;
+pub const MOVE_SPRINT: i32 = 7;
+
+/// CStreaming::ms_memoryAvailable (bytes); the game starts it at 50 MB.
+pub const STREAMING_MEMORY: usize = 0x008A_5A80;
+pub const STREAMING_MEMORY_WANTED: u32 = 256 * 1024 * 1024;
+
+/// Models we've asked the streamer for and are still waiting on.
+static PENDING: std::sync::Mutex<Vec<(u16, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+const MAX_PENDING: usize = 4;
+
+/// Non-blocking: true once the model is in memory; otherwise asks the streamer
+/// for it and returns false (try again next frame). Never stalls the game, and
+/// keeps at most a few requests outstanding: a pile of queued requests is what
+/// made a later "load everything now" overflow streaming memory and hang.
+pub fn request_model(model: u16) -> bool {
+    let mut pending = PENDING.lock().unwrap();
+    if Cmd::new(op::HAS_MODEL_LOADED).i(model as i32).run().cond {
+        pending.retain(|(m, _)| *m != model);
+        return true;
+    }
+    // Drop requests that never completed (and tell the streamer to forget them).
+    pending.retain(|(m, t)| {
+        let stale = t.elapsed() > std::time::Duration::from_secs(8);
+        if stale {
+            Cmd::new(op::MARK_MODEL_AS_NO_LONGER_NEEDED).i(*m as i32).run();
+        }
+        !stale
+    });
+    if pending.iter().any(|(m, _)| *m == model) {
+        return false;
+    }
+    if pending.len() >= MAX_PENDING {
+        return false;
+    }
+    Cmd::new(op::REQUEST_MODEL).i(model as i32).run();
+    pending.push((model, std::time::Instant::now()));
+    false
+}
+
+/// Make sure the streamer has room for co-op's extra peds and cars.
+pub fn ensure_streaming_memory() {
+    unsafe {
+        if read::<u32>(STREAMING_MEMORY) < STREAMING_MEMORY_WANTED {
+            write::<u32>(STREAMING_MEMORY, STREAMING_MEMORY_WANTED);
+        }
+    }
+}
+
+/// Let the streamer unload the model once nothing uses it.
+pub fn release_model(model: u16) {
+    Cmd::new(op::MARK_MODEL_AS_NO_LONGER_NEEDED).i(model as i32).run();
+}
+
+/// Free ped pool slots (140 total in this build).
+pub fn ped_slots_free() -> i32 {
+    unsafe { Pool::peds().map(|p| p.free_slots()).unwrap_or(0) }
+}
+
+pub fn vehicle_slots_free() -> i32 {
+    unsafe { Pool::vehicles().map(|p| p.free_slots()).unwrap_or(0) }
+}
+
+pub fn load_model(model: u16) {
+    let r = Cmd::new(op::HAS_MODEL_LOADED).i(model as i32).run();
+    if !r.cond {
+        Cmd::new(op::REQUEST_MODEL).i(model as i32).run();
+        Cmd::new(op::LOAD_ALL_MODELS_NOW).run();
+    }
+}
+
+pub fn player_char() -> Handle {
+    Cmd::new(op::GET_PLAYER_CHAR).i(0).out(0).run().handle(0)
+}

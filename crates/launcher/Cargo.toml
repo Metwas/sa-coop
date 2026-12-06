@@ -1,0 +1,18 @@
+[package]
+name = "launcher"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "sa-coop"
+path = "src/main.rs"
+
+[dependencies]
+protocol = { path = "../protocol" }
+gamedata = { path = "../gamedata" }
+server = { path = "../server" }
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+env_logger = "0.11"
+eframe = "0.38"

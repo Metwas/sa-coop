@@ -1,0 +1,600 @@
+//! Wire protocol shared by the server, the launcher and the in-game client hook.
+//!
+//! Transport is UDP. Every datagram is a bincode-encoded [`Packet`]. Messages
+//! that must arrive (joins, seat grants, mission events) are sent *reliable*:
+//! they carry a sequence number and are resent until acknowledged. High-rate
+//! state (positions, traffic) is sent unreliable and simply superseded.
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::ops::{Add, Mul, RangeInclusive, Sub};
+use std::time::{Duration, Instant};
+
+pub const PROTOCOL_VERSION: u32 = 11;
+pub const DEFAULT_PORT: u16 = 7777;
+/// LAN discovery broadcasts a `Discover` to every port in this range.
+pub const DISCOVERY_PORTS: RangeInclusive<u16> = 7777..=7786;
+/// Default port a master server listens on for server registration/list queries.
+pub const MASTER_PORT: u16 = 7790;
+pub const MAX_PASSENGERS: usize = 8;
+/// Skin id 0 is CJ (the only model that supports clothes).
+pub const CJ_SKIN: u16 = 0;
+
+pub type PlayerId = u16;
+pub type VehicleId = u32;
+
+// ---------------------------------------------------------------------------
+// Math
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub struct Vec3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl Vec3 {
+    pub fn cross(self, o: Vec3) -> Vec3 {
+        Vec3::new(self.y * o.z - self.z * o.y, self.z * o.x - self.x * o.z, self.x * o.y - self.y * o.x)
+    }
+    /// Unit vector (or unchanged if ~zero).
+    pub fn normalized(self) -> Vec3 {
+        let l = self.length();
+        if l < 1e-6 {
+            self
+        } else {
+            self * (1.0 / l)
+        }
+    }
+    pub const ZERO: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+    pub const fn new(x: f32, y: f32, z: f32) -> Self {
+        Self { x, y, z }
+    }
+    pub fn length(self) -> f32 {
+        (self.x * self.x + self.y * self.y + self.z * self.z).sqrt()
+    }
+    pub fn length_2d(self) -> f32 {
+        (self.x * self.x + self.y * self.y).sqrt()
+    }
+    pub fn distance(self, o: Vec3) -> f32 {
+        (self - o).length()
+    }
+    pub fn lerp(self, o: Vec3, t: f32) -> Vec3 {
+        self + (o - self) * t
+    }
+}
+impl Add for Vec3 {
+    type Output = Vec3;
+    fn add(self, o: Vec3) -> Vec3 {
+        Vec3::new(self.x + o.x, self.y + o.y, self.z + o.z)
+    }
+}
+impl Sub for Vec3 {
+    type Output = Vec3;
+    fn sub(self, o: Vec3) -> Vec3 {
+        Vec3::new(self.x - o.x, self.y - o.y, self.z - o.z)
+    }
+}
+impl Mul<f32> for Vec3 {
+    type Output = Vec3;
+    fn mul(self, s: f32) -> Vec3 {
+        Vec3::new(self.x * s, self.y * s, self.z * s)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Appearance
+// ---------------------------------------------------------------------------
+
+/// One CJ clothing piece, exactly as the game's `GIVE_PLAYER_CLOTHES_OUTSIDE_SHOP`
+/// expects it (texture name, model name, body part index from shopping.dat).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ClothingItem {
+    pub body_part: u8,
+    pub texture: String,
+    pub model: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Appearance {
+    /// Ped model id from peds.ide. 0 = CJ.
+    pub skin: u16,
+    /// Only applied when `skin == CJ_SKIN`.
+    pub clothes: Vec<ClothingItem>,
+    /// Custom skin (from the shared skins folder) by its file name; overrides `skin`.
+    #[serde(default)]
+    pub custom: Option<String>,
+    /// CJ's exact outfit as the game stores it (CPedClothesDesc: 28 clothing
+    /// keys + fat + muscle). Covers shop-bought clothes, haircuts and tattoos.
+    #[serde(default)]
+    pub cj_desc: Option<Vec<u32>>,
+}
+
+/// A ped one player owns (menu bodyguard / spawned person), mirrored on the
+/// other players' screens.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub struct OwnedPed {
+    /// owner-local id
+    pub id: u16,
+    pub model: u16,
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub heading: f32,
+    pub weapon: u8,
+    pub firing: bool,
+    pub aim: Vec3,
+    pub dead: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Sync state
+// ---------------------------------------------------------------------------
+
+/// Locomotion class; remote peds are driven with the game's own walk/run/sprint
+/// tasks so the native animation blend tree plays (no puppeted anims).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MoveState {
+    #[default]
+    Still,
+    Walk,
+    Run,
+    Sprint,
+}
+
+impl MoveState {
+    /// Classify from horizontal speed in metres/second.
+    pub fn from_speed(speed: f32) -> Self {
+        match speed {
+            s if s < 0.4 => MoveState::Still,
+            s if s < 2.6 => MoveState::Walk,
+            s if s < 6.2 => MoveState::Run,
+            _ => MoveState::Sprint,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub struct OnFootState {
+    pub pos: Vec3,
+    /// metres / second
+    pub vel: Vec3,
+    /// radians, game convention (0 = north / +Y)
+    pub heading: f32,
+    pub move_state: MoveState,
+    pub crouched: bool,
+    pub health: f32,
+    pub armor: f32,
+    /// current weapon type (0 = fist)
+    pub weapon: u8,
+    /// aim button held
+    pub aiming: bool,
+    /// attack/fire button held
+    pub firing: bool,
+    /// world point the player is aiming at (camera ray), when aiming/firing
+    pub aim: Vec3,
+    /// super powers: POWER_* bits
+    pub power: u8,
+}
+
+/// `OnFootState::power` bits.
+pub const POWER_FLYING: u8 = 1;
+pub const POWER_AURA: u8 = 2;
+pub const POWER_ENABLED: u8 = 4;
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub struct VehicleState {
+    pub id: VehicleId,
+    pub pos: Vec3,
+    /// metres / second
+    pub vel: Vec3,
+    /// angular velocity (game turn speed, per second)
+    pub turn: Vec3,
+    /// rotation rows: right, forward, up
+    pub right: Vec3,
+    pub forward: Vec3,
+    pub up: Vec3,
+    pub health: f32,
+    /// driver inputs, so other clients show the same steering / throttle / brakes
+    pub steer: f32,
+    pub gas: f32,
+    pub brake: f32,
+    pub handbrake: bool,
+}
+
+/// Server-simulated traffic car. Clients spawn and steer these; they never run
+/// their own traffic.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct TrafficCar {
+    pub id: VehicleId,
+    pub model: u16,
+    pub driver_model: u16,
+    pub colors: [u8; 2],
+    pub pos: Vec3,
+    /// radians, game convention
+    pub heading: f32,
+    /// metres / second along heading
+    pub speed: f32,
+    /// Upcoming lane points on the server's planned route (next junctions
+    /// first), so clients take the same turns.
+    pub waypoints: Vec<Vec3>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Seat {
+    Driver,
+    /// 0 = front passenger, 1 = rear left, 2 = rear right, ...
+    Passenger(u8),
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Occupant {
+    Player(PlayerId),
+    /// Traffic driver controlled by the server.
+    Npc,
+}
+
+/// Mod-shop state of a vehicle; replicated so everyone sees the same car.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Tuning {
+    /// installed upgrade models (1000..1193)
+    pub parts: Vec<u16>,
+    /// paint job index; None = plain colours
+    pub paintjob: Option<u8>,
+    /// 0 = stock, 1..=3 = engine upgrade stages (more acceleration and top speed)
+    pub engine: u8,
+    /// 0 = stock, 1..=3 = stronger brakes
+    pub brakes: u8,
+    pub bulletproof_tyres: bool,
+    /// bullet / fire / explosion / collision / melee proof
+    pub armour: bool,
+    /// wheel colour (game palette index); None = stock wheels
+    #[serde(default)]
+    pub wheel_colour: Option<u8>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct VehicleInfo {
+    pub id: VehicleId,
+    pub model: u16,
+    pub colors: [u8; 2],
+    pub max_passengers: u8,
+    pub driver: Option<Occupant>,
+    pub passengers: Vec<Option<Occupant>>,
+    pub traffic: bool,
+    pub state: VehicleState,
+    pub tuning: Tuning,
+}
+
+/// A vehicle the client found in its own world (parked car etc.) that the
+/// server doesn't know yet. Sent with the first enter request so the server
+/// can register it and replicate it to everyone else.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct LocalVehicle {
+    pub model: u16,
+    pub colors: [u8; 2],
+    pub pos: Vec3,
+    pub heading: f32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub enum VehicleRef {
+    Net(VehicleId),
+    Local(LocalVehicle),
+}
+
+// ---------------------------------------------------------------------------
+// Server listing / missions
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ServerInfo {
+    pub name: String,
+    pub port: u16,
+    pub players: u16,
+    pub max_players: u16,
+    /// Master servers host and track the co-op mission campaign.
+    pub master: bool,
+    pub active_mission: Option<String>,
+    pub version: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct MissionMarker {
+    pub id: String,
+    pub title: String,
+    pub pos: Vec3,
+    pub completed: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct MissionView {
+    pub id: String,
+    pub title: String,
+    pub objective: String,
+    pub target: Option<Vec3>,
+    pub radius: f32,
+    pub seconds_left: Option<u32>,
+    pub step: u16,
+    pub steps: u16,
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum ClientMsg {
+    /// Unconnected LAN discovery probe. Answered with `ServerMsg::Info`.
+    Discover,
+    Hello {
+        version: u32,
+        name: String,
+        appearance: Appearance,
+    },
+    OnFoot(OnFootState),
+    /// Sent by the driver of a vehicle (the driver is authoritative for it).
+    Driving(VehicleState),
+    /// Passenger heartbeat (lets the server know where we are).
+    Passenger { vehicle: VehicleId, seat: Seat, pos: Vec3 },
+    /// Tap F => any free seat (driver first). Hold F => hijack the driver seat.
+    EnterRequest {
+        vehicle: VehicleRef,
+        hijack: bool,
+        max_passengers: u8,
+    },
+    ExitVehicle { vehicle: VehicleId },
+    SetAppearance(Appearance),
+    Chat(String),
+    StartMission { id: String },
+    /// Mod menu: spawn a vehicle for everyone at `pos`.
+    /// `colors` / `tuning` set = a saved garage car (otherwise random colours, stock).
+    SpawnVehicle { model: u16, pos: Vec3, heading: f32, colors: Option<[u8; 2]>, tuning: Option<Tuning> },
+    /// Your spawned people / bodyguards, a few times a second.
+    OwnedPeds(Vec<OwnedPed>),
+    /// Energy blast fired from `from`, exploding at `to`; `charge` 0..=100.
+    PowerBlast { from: Vec3, to: Vec3, charge: u8 },
+    /// New paint / parts for a vehicle the sender is in.
+    TuneVehicle { id: VehicleId, colors: [u8; 2], tuning: Tuning },
+    /// A server pedestrian died in our game.
+    PedKilled { id: u32 },
+    Ping { t: u64 },
+    Bye,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum ServerMsg {
+    Info(ServerInfo),
+    Welcome {
+        your_id: PlayerId,
+        server_name: String,
+        master: bool,
+        spawn: Vec3,
+    },
+    Rejected { reason: String },
+    PlayerJoined { id: PlayerId, name: String, appearance: Appearance },
+    PlayerLeft { id: PlayerId },
+    PlayerAppearance { id: PlayerId, appearance: Appearance },
+    PlayerOnFoot { id: PlayerId, state: OnFootState },
+    /// Player-driven / parked player vehicles.
+    Vehicles(Vec<VehicleState>),
+    VehicleSpawned(VehicleInfo),
+    VehicleTuned { id: VehicleId, colors: [u8; 2], tuning: Tuning },
+    PowerBlast { id: PlayerId, from: Vec3, to: Vec3, charge: u8 },
+    OwnedPeds { owner: PlayerId, peds: Vec<OwnedPed> },
+    /// Everyone's position about once a second, at any distance (map blips).
+    PlayerPositions(Vec<(PlayerId, Vec3)>),
+    VehicleRemoved { id: VehicleId },
+    Occupancy {
+        vehicle: VehicleId,
+        driver: Option<Occupant>,
+        passengers: Vec<Option<Occupant>>,
+    },
+    EnterGranted {
+        vehicle: VehicleId,
+        seat: Seat,
+        /// Who gets dragged out (hijack).
+        jacking: Option<Occupant>,
+    },
+    EnterDenied { reason: String },
+    /// You were hijacked out of the driver seat.
+    Ejected { vehicle: VehicleId, by: PlayerId },
+    Traffic(Vec<TrafficCar>),
+    TrafficRemoved(Vec<VehicleId>),
+    /// Server pedestrians near you (5 Hz).
+    Peds(Vec<NetPed>),
+    PedsRemoved(Vec<u32>),
+    /// Someone killed this pedestrian: kill your copy too.
+    PedKilled { id: u32 },
+    MissionMarkers(Vec<MissionMarker>),
+    Mission(Option<MissionView>),
+    MissionPassed { title: String, reward: i32 },
+    MissionFailed { title: String, reason: String },
+    Chat { from: Option<PlayerId>, text: String },
+    Pong { t: u64 },
+}
+
+/// Master-server registry protocol (separate port, unreliable request/response).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum MasterMsg {
+    /// Game server heartbeat: "I exist at <your source ip>:port".
+    Register(ServerInfo),
+    Query,
+    List(Vec<(String, ServerInfo)>),
+}
+
+// ---------------------------------------------------------------------------
+// Packet + lightweight reliability
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Packet<M> {
+    /// Non-zero => reliable, must be acked.
+    pub seq: u32,
+    pub acks: Vec<u32>,
+    pub msg: Option<M>,
+}
+
+pub fn encode<T: Serialize>(v: &T) -> Vec<u8> {
+    bincode::serialize(v).expect("bincode serialize")
+}
+
+pub fn decode<T: DeserializeOwned>(b: &[u8]) -> Option<T> {
+    bincode::deserialize(b).ok()
+}
+
+const RESEND_AFTER: Duration = Duration::from_millis(150);
+const DEDUP_WINDOW: usize = 1024;
+
+/// Per-peer reliability state. One per connection on each side.
+#[derive(Default)]
+pub struct Channel {
+    next_seq: u32,
+    unacked: BTreeMap<u32, (Instant, Vec<u8>)>,
+    pending_acks: Vec<u32>,
+    seen: HashSet<u32>,
+    seen_order: VecDeque<u32>,
+}
+
+impl Channel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Encode an outgoing message. Reliable messages are stored for resend.
+    pub fn send<M: Serialize>(&mut self, msg: &M, reliable: bool) -> Vec<u8> {
+        let seq = if reliable {
+            self.next_seq = self.next_seq.wrapping_add(1).max(1);
+            self.next_seq
+        } else {
+            0
+        };
+        let pkt = Packet { seq, acks: std::mem::take(&mut self.pending_acks), msg: Some(msg) };
+        let bytes = encode(&pkt);
+        if reliable {
+            self.unacked.insert(seq, (Instant::now(), bytes.clone()));
+        }
+        bytes
+    }
+
+    /// Decode an incoming datagram. Returns `None` for pure acks, duplicates or garbage.
+    pub fn receive<M: DeserializeOwned>(&mut self, bytes: &[u8]) -> Option<M> {
+        let pkt: Packet<M> = decode(bytes)?;
+        for a in &pkt.acks {
+            self.unacked.remove(a);
+        }
+        if pkt.seq != 0 {
+            self.pending_acks.push(pkt.seq);
+            if !self.seen.insert(pkt.seq) {
+                return None; // duplicate resend
+            }
+            self.seen_order.push_back(pkt.seq);
+            if self.seen_order.len() > DEDUP_WINDOW {
+                if let Some(old) = self.seen_order.pop_front() {
+                    self.seen.remove(&old);
+                }
+            }
+        }
+        pkt.msg
+    }
+
+    /// Datagrams to (re)send now: overdue reliable packets plus a bare ack
+    /// packet if we owe acks and had nothing else to piggyback them on.
+    pub fn poll<M: Serialize>(&mut self) -> Vec<Vec<u8>> {
+        let now = Instant::now();
+        let mut out = Vec::new();
+        for (_, (sent, bytes)) in self.unacked.iter_mut() {
+            if now.duration_since(*sent) >= RESEND_AFTER {
+                *sent = now;
+                out.push(bytes.clone());
+            }
+        }
+        if !self.pending_acks.is_empty() {
+            let pkt: Packet<M> = Packet { seq: 0, acks: std::mem::take(&mut self.pending_acks), msg: None };
+            out.push(encode(&pkt));
+        }
+        out
+    }
+
+    pub fn unacked_count(&self) -> usize {
+        self.unacked.len()
+    }
+}
+
+/// Encode a one-off unconnected message (discovery, master queries).
+pub fn encode_bare<M: Serialize>(msg: &M) -> Vec<u8> {
+    encode(&Packet { seq: 0, acks: vec![], msg: Some(msg) })
+}
+
+pub fn decode_bare<M: DeserializeOwned>(b: &[u8]) -> Option<M> {
+    decode::<Packet<M>>(b)?.msg
+}
+
+/// GTA heading (radians, 0 = +Y, counter-clockwise) from a direction vector.
+pub fn heading_from_dir(dx: f32, dy: f32) -> f32 {
+    (-dx).atan2(dy)
+}
+
+/// Direction vector for a GTA heading.
+pub fn dir_from_heading(h: f32) -> (f32, f32) {
+    (-h.sin(), h.cos())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reliable_roundtrip_and_dedup() {
+        let mut a = Channel::new();
+        let mut b = Channel::new();
+        let bytes = a.send(&ClientMsg::Chat("hi".into()), true);
+        assert_eq!(b.receive::<ClientMsg>(&bytes), Some(ClientMsg::Chat("hi".into())));
+        assert_eq!(b.receive::<ClientMsg>(&bytes), None, "duplicate dropped");
+        assert_eq!(a.unacked_count(), 1);
+        for p in b.poll::<ServerMsg>() {
+            let _ = a.receive::<ServerMsg>(&p);
+        }
+        assert_eq!(a.unacked_count(), 0);
+    }
+
+    #[test]
+    fn heading_roundtrip() {
+        for h in [-3.0f32, -1.0, 0.0, 0.5, 2.0, 3.1] {
+            let (x, y) = dir_from_heading(h);
+            assert!((heading_from_dir(x, y) - h).abs() < 1e-4);
+        }
+    }
+}
+
+/// Written by the game client to `<game>/sa-coop/status.json` once a second;
+/// read by the launcher's Status tab.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct ClientStatus {
+    /// unix time (ms) of the last write; stale => game not running
+    pub updated_ms: u64,
+    pub server: String,
+    pub name: String,
+    /// human readable: connecting / connected / rejected: ... / disconnected: ...
+    pub state: String,
+    pub connected: bool,
+    pub ping_ms: u32,
+    pub my_id: Option<PlayerId>,
+    pub in_world: bool,
+    /// everyone on the server, including you
+    pub players: Vec<String>,
+    pub mission: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct NetPed {
+    pub id: u32,
+    pub model: u16,
+    pub pos: Vec3,
+    pub heading: f32,
+    /// metres / second (0 = standing)
+    pub speed: f32,
+    /// point it's walking towards
+    pub next: Vec3,
+    pub dead: bool,
+}
