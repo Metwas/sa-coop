@@ -369,3 +369,43 @@ fn owned_peds_and_outfits_relay() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+
+#[test]
+fn empty_cars_get_one_owner_whose_updates_everyone_follows() {
+    let port = 47_797;
+    let dir = std::env::temp_dir().join(format!("sa-coop-test-own2-{}", std::process::id()));
+    let cfg = ServerConfig { name: "OWNER".into(), port, master: false, data_dir: dir.clone(), game_dir: None, ..Default::default() };
+    let _server = start(cfg).expect("server start");
+    let mut a = TestClient::connect(port, "Alice");
+    let mut b = TestClient::connect(port, "Bob");
+    let (a_id, b_id) = (a.id, b.id);
+    let at = Vec3::new(2495.0, -1687.0, 13.5);
+    a.on_foot(at);
+    b.on_foot(at + Vec3::new(60.0, 0.0, 0.0));
+    std::thread::sleep(Duration::from_millis(150));
+    a.send(ClientMsg::SpawnVehicle { model: 411, pos: at + Vec3::new(3.0, 0.0, 0.0), heading: 0.0, colors: None, tuning: None }, true);
+    let ServerMsg::VehicleSpawned(car) = b.wait(|m| matches!(m, ServerMsg::VehicleSpawned(i) if i.model == 411), "bob sees the car") else { unreachable!() };
+    // Alice is nearest: she simulates it.
+    b.wait(|m| matches!(m, ServerMsg::VehicleOwner { id, owner: Some(o) } if *id == car.id && *o == a_id), "alice owns the empty car");
+    // Her updates for it reach Bob; Bob's (not the owner) are ignored.
+    let mut st = car.state;
+    st.pos = at + Vec3::new(5.0, 0.0, 0.0);
+    st.t = 1234;
+    for _ in 0..3 {
+        a.send(ClientMsg::VehicleSync(st), false);
+        a.on_foot(at);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    b.wait(|m| matches!(m, ServerMsg::Vehicles(v) if v.iter().any(|s| s.id == car.id && s.t == 1234)), "bob follows alice's car state");
+    let mut fake = st;
+    fake.t = 999;
+    b.send(ClientMsg::VehicleSync(fake), false);
+    std::thread::sleep(Duration::from_millis(200));
+    a.on_foot(at);
+    // Bob walks right up to it (Alice stays 3 m away; Bob ends up much closer than her -> switch).
+    a.on_foot(at + Vec3::new(-40.0, 0.0, 0.0));
+    b.on_foot(at + Vec3::new(4.0, 0.0, 0.0));
+    a.wait(|m| matches!(m, ServerMsg::VehicleOwner { id, owner: Some(o) } if *id == car.id && *o == b_id), "ownership moves to bob");
+    assert!(!a.log.iter().any(|m| matches!(m, ServerMsg::Vehicles(v) if v.iter().any(|s| s.t == 999))), "non-owner update relayed");
+    let _ = std::fs::remove_dir_all(dir);
+}

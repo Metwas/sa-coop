@@ -5,12 +5,13 @@
 //! they carry a sequence number and are resent until acknowledged. High-rate
 //! state (positions, traffic) is sent unreliable and simply superseded.
 
+pub mod interp;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ops::{Add, Mul, RangeInclusive, Sub};
 use std::time::{Duration, Instant};
 
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 pub const DEFAULT_PORT: u16 = 7777;
 /// LAN discovery broadcasts a `Discover` to every port in this range.
 pub const DISCOVERY_PORTS: RangeInclusive<u16> = 7777..=7786;
@@ -175,6 +176,8 @@ pub struct OnFootState {
     pub aim: Vec3,
     /// super powers: POWER_* bits
     pub power: u8,
+    /// sender's clock (ms) when this was captured, for interpolation (0 = untimed)
+    pub t: u32,
 }
 
 /// `OnFootState::power` bits.
@@ -200,6 +203,8 @@ pub struct VehicleState {
     pub gas: f32,
     pub brake: f32,
     pub handbrake: bool,
+    /// sender's clock (ms) when this was captured, for interpolation (0 = untimed)
+    pub t: u32,
 }
 
 /// Server-simulated traffic car. Clients spawn and steer these; they never run
@@ -335,6 +340,8 @@ pub enum ClientMsg {
     OnFoot(OnFootState),
     /// Sent by the driver of a vehicle (the driver is authoritative for it).
     Driving(VehicleState),
+    /// State of an empty car whose physics we own (see `ServerMsg::VehicleOwner`).
+    VehicleSync(VehicleState),
     /// Passenger heartbeat (lets the server know where we are).
     Passenger { vehicle: VehicleId, seat: Seat, pos: Vec3 },
     /// Tap F => any free seat (driver first). Hold F => hijack the driver seat.
@@ -376,6 +383,9 @@ pub enum ServerMsg {
     PlayerLeft { id: PlayerId },
     PlayerAppearance { id: PlayerId, appearance: Appearance },
     PlayerOnFoot { id: PlayerId, state: OnFootState },
+    /// Whose game simulates this empty car (the nearest player); everyone else
+    /// follows that player's updates.
+    VehicleOwner { id: VehicleId, owner: Option<PlayerId> },
     /// Player-driven / parked player vehicles.
     Vehicles(Vec<VehicleState>),
     VehicleSpawned(VehicleInfo),

@@ -107,6 +107,11 @@ crates/injector     process launcher / DLL injector
 - There's no in-game chat input yet. Chat and system messages appear as help text.
 - Story missions from `main.scm` still run single-player on each client. The co-op campaign is the server's mission system.
 
+## How sync works
+
+- **Interpolation:** every player and car update carries the sender's clock time. Other players are shown about 110 ms in the past, blending smoothly between real updates, the same way GTA Online does it. If updates stop, they keep moving for at most 250 ms. The server forwards each update the moment it arrives.
+- **Car ownership:** every player car has one owner whose game simulates it. That's the driver, or for an empty car, the nearest player within 150 m. Ownership only switches when someone is at least 8 m closer. The owner sends the car's state 10 times a second while it moves and every 2 s at rest, and everyone else follows. So a parked car you bump moves on everyone's screen.
+
 ## Super powers
 
 Turn them on in **F7 → Super powers**. They work on foot:

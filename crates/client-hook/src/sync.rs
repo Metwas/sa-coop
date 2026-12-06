@@ -8,6 +8,7 @@
 //! * Traffic: spawned and steered from server state only; local traffic is disabled.
 //! * F key: tap = any free seat (driver first), hold = hijack the driver seat.
 
+use protocol::interp::Timeline;
 use crate::game::{self, op, Cmd, Handle};
 use crate::net::Net;
 use protocol::*;
@@ -18,6 +19,21 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 const SEND_EVERY: Duration = Duration::from_millis(50);
+
+/// Whose updates a car follows: its player driver, else the player who owns
+/// (simulates) it while empty - unless that's us.
+fn state_source(v: &NetVehicle, me: Option<PlayerId>) -> Option<Occupant> {
+    match v.driver {
+        Some(Occupant::Player(p)) => Some(Occupant::Player(p)),
+        _ => v.owner.filter(|o| Some(*o) != me).map(Occupant::Player),
+    }
+}
+
+/// Milliseconds on this client's own clock (stamped on outgoing states).
+fn now_ms() -> f64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0 + 1000.0
+}
 const HOLD_TO_HIJACK: Duration = Duration::from_millis(450);
 const ENTER_RANGE: f32 = 7.0;
 const SPAWN_RADIUS: f32 = 220.0;
@@ -61,9 +77,17 @@ struct RemotePlayer {
     was_firing: bool,
     /// spawned as the generic stand-in although they're CJ (upgrade later)
     generic_cj: bool,
+    /// timestamped states, shown a little in the past (snapshot interpolation)
+    timeline: Timeline<OnFootState>,
 }
 
 struct NetVehicle {
+    /// driver's timestamped states (snapshot interpolation), and whose they are
+    timeline: Timeline<VehicleState>,
+    timeline_driver: Option<Occupant>,
+    /// player whose game simulates this car while it's empty
+    owner: Option<PlayerId>,
+    last_sync: Instant,
     model: u16,
     colors: [u8; 2],
     traffic: bool,
@@ -395,6 +419,8 @@ impl Sync {
         self.check_outfit(me_ptr);
         self.send_owned_peds();
         self.update_owned_peds(my_pos);
+        self.apply_interpolation();
+        self.send_owned_vehicles();
         self.update_remote_players(my_pos);
         stage!("remote players done");
         self.purge_ambient_traffic(my_pos, car);
@@ -856,6 +882,7 @@ impl Sync {
                         combo: 0,
                         was_firing: false,
                         generic_cj: false,
+                        timeline: Timeline::new(),
                         name,
                         appearance,
                         ped: None,
@@ -891,9 +918,14 @@ impl Sync {
             }
             ServerMsg::PlayerOnFoot { id, state } => {
                 if let Some(rp) = self.players.get_mut(&id) {
-                    rp.state = state;
+                    if state.t != 0 {
+                        rp.timeline.push(state.t, now_ms(), state);
+                    }
+                    if !rp.has_state || state.t == 0 {
+                        rp.state = state;
+                        rp.state_time = Instant::now();
+                    }
                     rp.has_state = true;
-                    rp.state_time = Instant::now();
                 }
             }
             ServerMsg::Vehicles(states) => {
@@ -902,14 +934,47 @@ impl Sync {
                     if Some(s.id) == my_vehicle {
                         continue;
                     }
+                    let me = self.my_id;
                     if let Some(v) = self.vehicles.get_mut(&s.id) {
-                        v.target = s;
-                        v.target_time = Instant::now();
-                        v.new_rotation = true;
+                        if v.owner.is_some() && v.owner == me && !matches!(v.driver, Some(Occupant::Player(_))) {
+                            continue; // we simulate it: ignore our own echoes / stale copies
+                        }
+                        let src = state_source(v, me);
+                        if s.t != 0 && src.is_some() {
+                            if v.timeline_driver != src {
+                                v.timeline.clear();
+                                v.timeline_driver = src;
+                            }
+                            v.timeline.push(s.t, now_ms(), s);
+                            if v.timeline.newest_age(now_ms()).is_none() {
+                                v.target = s;
+                                v.target_time = Instant::now();
+                            }
+                        } else {
+                            v.target = s;
+                            v.target_time = Instant::now();
+                            v.new_rotation = true;
+                        }
                     }
                 }
             }
             ServerMsg::VehicleSpawned(info) => self.on_vehicle_info(info),
+            ServerMsg::VehicleOwner { id, owner } => {
+                let me = self.my_id;
+                if let Some(v) = self.vehicles.get_mut(&id) {
+                    v.owner = owner;
+                    v.timeline.clear();
+                    v.timeline_driver = None;
+                    if owner.is_some() && owner == me {
+                        // ours to simulate now: normal physics, no remote control
+                        if let Some((_, ptr)) = veh_valid(v.handle) {
+                            if unsafe { game::status(ptr) } == game::STATUS_PLAYER_REMOTE && !matches!(v.driver, Some(Occupant::Player(_))) {
+                                unsafe { game::set_status(ptr, game::STATUS_ABANDONED) };
+                            }
+                        }
+                    }
+                }
+            }
             ServerMsg::OwnedPeds { owner, peds } => {
                 let now = Instant::now();
                 for p in &peds {
@@ -994,6 +1059,10 @@ impl Sync {
                 tuning: Default::default(),
                 applied: None,
                 spawned_by_us: false,
+                timeline: Timeline::new(),
+                timeline_driver: None,
+                owner: None,
+                last_sync: Instant::now(),
                     });
                     if v.traffic {
                         v.target.pos = c.pos;
@@ -1133,6 +1202,10 @@ impl Sync {
                 tuning: info.tuning.clone(),
                 applied: None,
                 spawned_by_us: false,
+                timeline: Timeline::new(),
+                timeline_driver: None,
+                owner: None,
+                last_sync: Instant::now(),
             },
         );
     }
@@ -1158,6 +1231,10 @@ impl Sync {
                 tuning: Default::default(),
                 applied: None,
                 spawned_by_us: false,
+                timeline: Timeline::new(),
+                timeline_driver: None,
+                owner: None,
+                last_sync: Instant::now(),
         });
         if v.handle.is_none() {
             v.handle = Some(local.handle);
@@ -1521,6 +1598,76 @@ impl Sync {
         }
     }
 
+    /// Feed the blended (slightly delayed) state of every remote player and
+    /// player-driven car to the code that moves their stand-ins, with age 0:
+    /// the timeline already did the timing, so no further guessing ahead.
+    fn apply_interpolation(&mut self) {
+        let now = now_ms();
+        let inst = Instant::now();
+        for rp in self.players.values_mut() {
+            if let Some(s) = rp.timeline.sample(now) {
+                rp.state = s;
+                rp.state_time = inst;
+            }
+        }
+        let mine = self.my_driven_vehicle();
+        let me = self.my_id;
+        for (id, v) in self.vehicles.iter_mut() {
+            if Some(*id) == mine || v.traffic {
+                continue;
+            }
+            let src = state_source(v, me);
+            if src.is_none() || v.timeline_driver != src {
+                if !v.timeline.is_empty() {
+                    v.timeline.clear();
+                    v.timeline_driver = None;
+                }
+                continue;
+            }
+            if let Some(s) = v.timeline.sample(now) {
+                v.target = s;
+                v.target_time = inst;
+                v.new_rotation = true;
+            }
+        }
+    }
+
+    /// Empty cars we own: send their state (10 Hz while moving, every 2 s at rest).
+    fn send_owned_vehicles(&mut self) {
+        let Some(me) = self.my_id else { return };
+        let mut out = vec![];
+        for (id, v) in self.vehicles.iter_mut() {
+            if v.traffic || v.owner != Some(me) || matches!(v.driver, Some(Occupant::Player(_))) {
+                continue;
+            }
+            let Some((_, vp)) = veh_valid(v.handle) else { continue };
+            let (vel, turn) = unsafe { (game::velocity(vp), game::turn_speed(vp)) };
+            let moving = vel.length() > 0.3 || turn.length() > 0.2;
+            let every = if moving { Duration::from_millis(100) } else { Duration::from_secs(2) };
+            if v.last_sync.elapsed() < every {
+                continue;
+            }
+            v.last_sync = Instant::now();
+            let (right, forward, up) = unsafe { game::rotation(vp) };
+            out.push(VehicleState {
+                id: *id,
+                pos: unsafe { game::position(vp) },
+                vel,
+                turn,
+                right,
+                forward,
+                up,
+                health: unsafe { crate::mem::read::<f32>(vp + game::VEH_HEALTH) },
+                handbrake: unsafe { game::handbrake(vp) },
+                t: now_ms() as u32,
+                ..Default::default()
+            });
+        }
+        for s in out {
+            self.net.send(ClientMsg::VehicleSync(s), false);
+        }
+    }
+
     fn my_driven_vehicle(&self) -> Option<VehicleId> {
         match self.my_seat {
             Some((v, Seat::Driver)) => Some(v),
@@ -1635,6 +1782,7 @@ impl Sync {
                         gas: crate::mem::read::<f32>(vp + game::VEH_GAS),
                         brake: crate::mem::read::<f32>(vp + game::VEH_BRAKE),
                         handbrake: game::handbrake(vp),
+                        t: now_ms() as u32,
                     };
                     // Our own record follows the car too, so nothing ever pulls it back
                     // to where we got in (e.g. right after we climb out).
@@ -1694,6 +1842,7 @@ impl Sync {
                             firing,
                             aim,
                             power: self.powers.flags(),
+                            t: now_ms() as u32,
                         }),
                         false,
                     );
@@ -2006,10 +2155,17 @@ impl Sync {
                         }
                         continue; // we are authoritative
                     }
+                    let player_driver = matches!(v.driver, Some(Occupant::Player(_)));
+                    if !v.traffic && !player_driver && v.owner.is_some() && v.owner == my_id {
+                        continue; // empty car we simulate: our physics is the truth (sent below)
+                    }
                     unsafe {
                         if v.traffic {
                             steer_traffic(v, h, ptr, my_pos);
-                        } else if matches!(v.driver, Some(Occupant::Player(_))) {
+                        } else if player_driver {
+                            steer_remote_vehicle(v, h, ptr);
+                        } else if v.owner.is_some() && !v.timeline.is_empty() {
+                            // empty car someone else simulates: follow their updates
                             steer_remote_vehicle(v, h, ptr);
                         } else if game::status(ptr) == game::STATUS_PLAYER_REMOTE && !mine {
                             // Remote driver got out: let it roll to a stop like a normal parked car.
@@ -2758,10 +2914,11 @@ unsafe fn steer_remote_vehicle(v: &mut NetVehicle, h: Handle, ptr: usize) {
         v.new_rotation = false;
         return;
     }
-    // Ease the rotation toward the driver's instead of snapping on every packet.
+    // Ease toward the driver's rotation. The target is already a smooth blend
+    // of real states (snapshot interpolation), so this only hides tiny steps.
     let (cr, cf, cu) = game::rotation(ptr);
     let _ = cr;
-    let a = 0.25;
+    let a = 0.6;
     let f = (cf + (t.forward - cf) * a).normalized();
     let u0 = (cu + (t.up - cu) * a).normalized();
     let r = f.cross(u0).normalized();

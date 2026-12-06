@@ -171,6 +171,8 @@ struct Vehicle {
     info: VehicleInfo,
     traffic: Option<traffic::Agent>,
     last_update: Instant,
+    /// player whose game simulates this car while nobody drives it
+    owner: Option<PlayerId>,
 }
 
 impl Vehicle {
@@ -208,6 +210,7 @@ struct Server {
     last_register: Instant,
     last_status: Instant,
     last_parked_send: Instant,
+    last_owner_check: Instant,
     last_positions: Instant,
 }
 
@@ -315,6 +318,7 @@ impl Server {
             last_register: now - Duration::from_secs(60),
             last_status: now,
             last_parked_send: now,
+            last_owner_check: now,
             last_positions: now,
         };
         s.log(format!(
@@ -481,6 +485,10 @@ impl Server {
         for vi in vinfos {
             self.send(id, ServerMsg::VehicleSpawned(vi), true);
         }
+        let owners: Vec<(VehicleId, PlayerId)> = self.vehicles.iter().filter_map(|(vid, v)| v.owner.map(|o| (*vid, o))).collect();
+        for (vid, o) in owners {
+            self.send(id, ServerMsg::VehicleOwner { id: vid, owner: Some(o) }, true);
+        }
         if let Some(m) = &self.missions {
             let markers = m.markers();
             let view = m.view();
@@ -512,6 +520,9 @@ impl Server {
                 p.pos = state.pos;
                 p.health = state.health;
                 p.on_foot = Some(state);
+                // Forward at once (not on the next tick): lower latency, and every
+                // timestamped state reaches the others for smooth interpolation.
+                self.relay_near(pid, state.pos, &ServerMsg::PlayerOnFoot { id: pid, state });
             }
             ClientMsg::Driving(state) => {
                 let is_driver = self.vehicles.get(&state.id).is_some_and(|v| v.info.driver == Some(Occupant::Player(pid)));
@@ -525,6 +536,16 @@ impl Server {
                 p.pos = state.pos;
                 p.on_foot = None;
                 p.entering_since = None;
+                self.relay_near(pid, state.pos, &ServerMsg::Vehicles(vec![state]));
+            }
+            ClientMsg::VehicleSync(state) => {
+                let Some(v) = self.vehicles.get_mut(&state.id) else { return };
+                if v.owner != Some(pid) || v.has_players() || v.traffic.is_some() {
+                    return;
+                }
+                v.info.state = state;
+                v.last_update = Instant::now();
+                self.relay_near(pid, state.pos, &ServerMsg::Vehicles(vec![state]));
             }
             ClientMsg::Passenger { vehicle, seat: _, pos } => {
                 let p = self.players.get_mut(&pid).unwrap();
@@ -761,7 +782,7 @@ impl Server {
                 ..Default::default()
             },
         };
-        self.vehicles.insert(id, Vehicle { info: info.clone(), traffic: None, last_update: Instant::now() });
+        self.vehicles.insert(id, Vehicle { info: info.clone(), traffic: None, last_update: Instant::now(), owner: None });
         self.broadcast(ServerMsg::VehicleSpawned(info), true, None);
         id
     }
@@ -823,6 +844,7 @@ impl Server {
         self.step_traffic(dt);
         self.step_peds(dt);
         self.step_missions();
+        self.update_owners();
         self.broadcast_state();
 
         // Reliability resends / bare acks.
@@ -857,25 +879,17 @@ impl Server {
                 }
             }
         }
-        // On-foot players.
-        let foot: Vec<(PlayerId, OnFootState)> = self.players.iter().filter_map(|(id, p)| p.on_foot.map(|s| (*id, s))).collect();
-        for (id, state) in &foot {
-            for (oid, o) in self.players.iter_mut() {
-                if oid != id && o.pos.distance(state.pos) < STREAM_RADIUS {
-                    let b = o.chan.send(&ServerMsg::PlayerOnFoot { id: *id, state: *state }, false);
-                    let _ = self.sock.send_to(&b, o.addr);
-                }
-            }
-        }
-        // Player vehicles: driven ones every tick, parked ones every 2 s.
+        // On-foot players and driven cars are relayed the moment their update
+        // arrives (relay_near). Parked player cars: every 2 s.
         let parked_too = self.last_parked_send.elapsed() > Duration::from_secs(2);
-        if parked_too {
-            self.last_parked_send = Instant::now();
+        if !parked_too {
+            return;
         }
+        self.last_parked_send = Instant::now();
         let states: Vec<VehicleState> = self
             .vehicles
             .values()
-            .filter(|v| v.traffic.is_none() && (parked_too || matches!(v.info.driver, Some(Occupant::Player(_)))))
+            .filter(|v| v.traffic.is_none() && !matches!(v.info.driver, Some(Occupant::Player(_))))
             .map(|v| v.info.state)
             .collect();
         if !states.is_empty() {
@@ -1037,7 +1051,7 @@ impl Server {
                         ..Default::default()
                     },
                 };
-                self.vehicles.insert(id, Vehicle { info, traffic: Some(agent), last_update: Instant::now() });
+                self.vehicles.insert(id, Vehicle { info, traffic: Some(agent), last_update: Instant::now(), owner: None });
                 budget -= 1;
             }
         }
@@ -1131,6 +1145,53 @@ impl Server {
         if let Some(p) = self.players.get_mut(&pid) {
             let b = p.chan.send(&msg, reliable);
             let _ = self.sock.send_to(&b, p.addr);
+        }
+    }
+
+    /// Give every player car one simulating owner: its driver, or (empty) the
+    /// nearest player within range, switching only when someone is clearly closer.
+    fn update_owners(&mut self) {
+        if self.last_owner_check.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        self.last_owner_check = Instant::now();
+        const RANGE: f32 = 150.0;
+        const HYSTERESIS: f32 = 8.0;
+        let players: Vec<(PlayerId, Vec3)> = self.players.iter().map(|(id, p)| (*id, p.pos)).collect();
+        let mut changes = vec![];
+        for (vid, v) in self.vehicles.iter_mut() {
+            if v.traffic.is_some() {
+                continue;
+            }
+            let pos = v.info.state.pos;
+            let want = if let Some(Occupant::Player(d)) = v.info.driver {
+                Some(d)
+            } else {
+                let nearest = players.iter().map(|(id, p)| (*id, p.distance(pos))).filter(|(_, d)| *d < RANGE).min_by(|a, b| a.1.total_cmp(&b.1));
+                let current = v.owner.and_then(|o| players.iter().find(|(id, _)| *id == o)).map(|(id, p)| (*id, p.distance(pos))).filter(|(_, d)| *d < RANGE);
+                match (current, nearest) {
+                    (Some((c, dc)), Some((n, dn))) if n != c && dn + HYSTERESIS < dc => Some(n),
+                    (Some((c, _)), _) => Some(c),
+                    (None, n) => n.map(|(id, _)| id),
+                }
+            };
+            if want != v.owner {
+                v.owner = want;
+                changes.push((*vid, want));
+            }
+        }
+        for (id, owner) in changes {
+            self.broadcast(ServerMsg::VehicleOwner { id, owner }, true, None);
+        }
+    }
+
+    /// Unreliable send to every other player within streaming range of `at`.
+    fn relay_near(&mut self, from: PlayerId, at: Vec3, msg: &ServerMsg) {
+        for (id, p) in self.players.iter_mut() {
+            if *id != from && p.pos.distance(at) < STREAM_RADIUS {
+                let b = p.chan.send(msg, false);
+                let _ = self.sock.send_to(&b, p.addr);
+            }
         }
     }
 
