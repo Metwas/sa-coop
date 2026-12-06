@@ -125,7 +125,9 @@ cp "$ROOT/dist/sa_coop_client.dll" "$ROOT/dist/sa-coop-injector.exe" "$GAME/sa-c
 
 # Desktop launcher entry.
 APPS="$HOME/.local/share/applications"
-mkdir -p "$APPS"
+ICONS="$HOME/.local/share/icons/hicolor/256x256/apps"
+mkdir -p "$APPS" "$ICONS"
+cp "$ROOT/crates/launcher/assets/icon.png" "$ICONS/sa-coop.png"
 cat > "$APPS/sa-coop.desktop" <<EOF
 [Desktop Entry]
 Type=Application
@@ -133,6 +135,8 @@ Name=SA Co-op
 Comment=GTA San Andreas co-op launcher
 Exec=$ROOT/dist/sa-coop
 Path=$ROOT/dist
+Icon=$ICONS/sa-coop.png
+StartupWMClass=sa-coop
 Terminal=false
 Categories=Game;
 EOF

@@ -36,13 +36,28 @@ fn main() -> eframe::Result {
     }));
     log::info!("SA Co-op launcher {} starting", env!("CARGO_PKG_VERSION"));
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("SA Co-op").with_inner_size([1040.0, 720.0]).with_min_inner_size([760.0, 480.0]),
+        viewport: egui::ViewportBuilder::default().with_title("SA Co-op")
+            // Wayland takes the window icon from the .desktop file with this id
+            .with_app_id("sa-coop")
+            .with_icon(icon())
+            .with_inner_size([1040.0, 720.0])
+            .with_min_inner_size([760.0, 480.0]),
         ..Default::default()
     };
     eframe::run_native("SA Co-op", opts, Box::new(|cc| {
         theme::install(&cc.egui_ctx);
-        Ok(Box::new(App::new()))
+        let mut app = App::new();
+        let icon = icon();
+        let img = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
+        let opts = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
+        app.logo = Some(cc.egui_ctx.load_texture("logo", img, opts));
+        Ok(Box::new(app))
     }))
+}
+
+/// The app's emblem (window icon and header logo).
+fn icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("bundled icon is a valid PNG")
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -71,6 +86,7 @@ enum BgResult {
 }
 
 struct App {
+    logo: Option<egui::TextureHandle>,
     tab: Tab,
     settings: Settings,
     peds: Vec<PedModel>,
@@ -100,6 +116,7 @@ impl App {
         let (tx, rx) = channel();
         let settings = Settings::load();
         let mut app = App {
+            logo: None,
             tab: Tab::Play,
             settings,
             peds: vec![],
@@ -777,9 +794,10 @@ impl eframe::App for App {
         let bar_frame = |ui: &egui::Ui| egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(egui::Margin::symmetric(16, 10));
         egui::Panel::top("tabs").frame(bar_frame(ui)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("SA").size(24.0).strong().color(theme::ACCENT));
-                ui.label(RichText::new("Co-op").size(24.0).strong());
-                ui.add_space(18.0);
+                if let Some(logo) = &self.logo {
+                    ui.add(egui::Image::new(logo).fit_to_exact_size(egui::vec2(56.0, 56.0))).on_hover_text("SA Co-op");
+                }
+                ui.add_space(10.0);
                 ui.spacing_mut().button_padding = egui::vec2(16.0, 6.0);
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for (t, name) in [(Tab::Play, "Servers"), (Tab::Character, "Character"), (Tab::Host, "Host"), (Tab::Status, "Status & logs"), (Tab::Settings, "Settings")] {
