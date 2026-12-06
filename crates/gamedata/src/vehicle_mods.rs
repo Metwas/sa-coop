@@ -138,6 +138,13 @@ impl VehicleMod {
         Ok(())
     }
 
+    /// Its own paint jobs: (number from 0, file).
+    pub fn paintjobs(&self) -> Vec<(u8, &Path)> {
+        let s = stem(&self.dff);
+        let n = |p: &PathBuf| paintjob(&stem(p), &s)?.to_digit(10)?.checked_sub(1);
+        self.paintjobs.iter().filter_map(|p| Some((n(p)? as u8, p.as_path()))).collect()
+    }
+
     pub fn usable(&self) -> bool {
         self.enabled && self.problem.is_none() && self.replaces.is_some()
     }

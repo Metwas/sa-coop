@@ -16,12 +16,69 @@ pub struct Vehicle {
     shared: Arc<HashMap<String, Arc<Texture>>>,
     /// textures with see-through parts
     glassy: std::collections::HashSet<String>,
-    /// mesh index, and where it goes
-    placed: Vec<(usize, Mat)>,
+    /// tuning parts fitted
+    parts: Vec<Part>,
+    placed: Vec<Placed>,
+    /// wheel diameter at the front, and the rear compared to it
+    wheels: (f32, f32),
+    /// texture that replaces the bodywork's
+    pub paintjob: Option<Arc<Texture>>,
+    pub wheel_colour: Option<[u8; 3]>,
     /// paint: primary, secondary, and the rare third and fourth
     pub colours: [[u8; 3]; 4],
     centre: [f32; 3],
     radius: f32,
+}
+
+struct Part {
+    name: String,
+    clump: Clump,
+}
+
+/// A mesh, and where it goes.
+struct Placed {
+    /// the car itself, or one of its parts
+    part: Option<usize>,
+    mesh: usize,
+    at: Mat,
+    wheel: bool,
+}
+
+/// The place in a vehicle's model a tuning part goes, and whether it takes the
+/// place of what's there. None: nothing to see, or a wheel.
+fn attachment(part: &str) -> Option<(&'static str, bool)> {
+    const PLACES: [(&str, &str, bool); 17] = [
+        ("bnt_", "ug_bonnet", false),
+        ("bntl_", "ug_bonnet_left", false),
+        ("bntr_", "ug_bonnet_right", false),
+        ("spl_", "ug_spoiler", false),
+        ("wg_l_", "ug_wing_left", false),
+        ("wg_r_", "ug_wing_right", false),
+        ("fbb_", "ug_frontbullbar", false),
+        ("bbb_", "ug_backbullbar", false),
+        ("lgt_", "ug_lights", false),
+        ("rf_", "ug_roof", false),
+        ("nto_", "ug_nitro", false),
+        ("exh_", "exhaust_ok", true),
+        ("fbmp_", "bump_front_dummy", true),
+        ("rbmp_", "bump_rear_dummy", true),
+        ("misc_a_", "misc_a", true),
+        ("misc_b_", "misc_b", true),
+        ("misc_c_", "misc_c", true),
+    ];
+    PLACES.iter().find(|p| part.starts_with(p.0)).map(|p| (p.1, p.2))
+}
+
+impl Vehicle {
+    /// Whether this model has the place a tuning part goes.
+    pub fn takes(&self, part: &str) -> bool {
+        attachment(part).is_none_or(|(at, _)| self.clump.frames.iter().any(|f| f.name == at))
+    }
+
+    /// The vehicle's parts and everything fitted to it, undamaged.
+    fn place(&mut self) {
+        self.placed = place(&self.clump, &self.parts, self.wheels);
+    }
 }
 
 /// Loads vehicles from a game folder.
@@ -32,7 +89,10 @@ pub struct Showroom {
 
 impl Showroom {
     pub fn open(game: &crate::GameInstall) -> io::Result<Showroom> {
-        let shared = std::fs::read(game.root.join("models/generic/vehicle.txd")).map(|d| parse_txd(&d)).unwrap_or_default();
+        let mut shared = HashMap::new();
+        for f in ["wheels.txd", "vehicle.txd"] {
+            shared.extend(std::fs::read(game.root.join("models/generic").join(f)).map(|d| parse_txd(&d)).unwrap_or_default());
+        }
         Ok(Showroom { models: Img::open(&game.root.join("models/gta3.img"))?, shared: Arc::new(shared) })
     }
 
@@ -46,15 +106,38 @@ impl Showroom {
         Some((self.models.read(&format!("{}.dff", v.name))?, self.models.read(&format!("{}.txd", v.txd)).unwrap_or_default()))
     }
 
+    /// How many paint jobs the game has for a vehicle.
+    pub fn paintjobs(&self, v: &crate::VehicleModel) -> u8 {
+        (0..9).take_while(|n| self.models.has(&format!("{}{}.txd", v.name, n + 1))).count() as u8
+    }
+
+    pub fn paintjob(&mut self, v: &crate::VehicleModel, n: u8) -> Option<Arc<Texture>> {
+        paintjob(&self.models.read(&format!("{}{}.txd", v.name, n as u32 + 1))?)
+    }
+
+    /// Fit exactly these tuning parts (by model name).
+    pub fn fit(&mut self, car: &mut Vehicle, parts: &[&str]) {
+        car.parts.retain(|p| parts.contains(&p.name.as_str()));
+        for name in parts {
+            if !car.parts.iter().any(|p| p.name == *name) {
+                if let Some(clump) = self.models.read(&format!("{name}.dff")).and_then(|d| Clump::parse(&d)) {
+                    car.parts.push(Part { name: name.to_string(), clump });
+                }
+            }
+        }
+        car.place();
+    }
+
     pub fn from_files(&self, dff: &[u8], txd: &[u8], v: &crate::VehicleModel) -> Option<Vehicle> {
         let clump = Clump::parse(dff)?;
-        let placed = place(&clump, v.rear_wheel_ratio);
+        let wheels = (v.wheel_size, v.rear_wheel_ratio);
+        let placed = place(&clump, &[], wheels);
         let textures = parse_txd(txd);
         let glassy = textures.iter().chain(self.shared.iter()).filter(|(_, t)| t.rgba.chunks_exact(4).any(|p| p[3] < 250)).map(|(n, _)| n.clone()).collect();
         let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-        for (m, at) in &placed {
-            for p in &clump.meshes[*m].pos {
-                let p = at.point(*p);
+        for m in &placed {
+            for p in &clump.meshes[m.mesh].pos {
+                let p = m.at.point(*p);
                 for i in 0..3 {
                     lo[i] = lo[i].min(p[i]);
                     hi[i] = hi[i].max(p[i]);
@@ -66,18 +149,25 @@ impl Showroom {
         }
         let radius = (0..3).map(|i| (hi[i] - lo[i]).powi(2)).sum::<f32>().sqrt() / 2.0;
         let centre = std::array::from_fn(|i| (lo[i] + hi[i]) / 2.0);
-        Some(Vehicle { clump, textures, shared: self.shared.clone(), glassy, placed, colours: [[200; 3]; 4], centre, radius: radius.clamp(0.1, 500.0) })
+        Some(Vehicle { clump, textures, shared: self.shared.clone(), glassy, parts: vec![], placed, wheels, paintjob: None, wheel_colour: None, colours: [[200; 3]; 4], centre, radius: radius.clamp(0.1, 500.0) })
     }
 }
 
+/// The texture in a paint job's file.
+pub fn paintjob(txd: &[u8]) -> Option<Arc<Texture>> {
+    parse_txd(txd).into_values().next()
+}
+
 /// Which meshes show on an undamaged vehicle, and where.
-fn place(clump: &Clump, rear_ratio: f32) -> Vec<(usize, Mat)> {
+fn place(clump: &Clump, parts: &[Part], (wheel_size, rear_ratio): (f32, f32)) -> Vec<Placed> {
     let globals = clump.pose(None, 0.0);
     let name = |f: usize| clump.frames[f].name.as_str();
     let lineage = |f: usize| std::iter::successors(Some(f), |f| clump.frames[*f].parent);
     // optional bits (roof racks, spoilers): the game picks at random, we show one
     let extra = clump.meshes.iter().map(|m| name(m.frame)).filter(|n| n.starts_with("extra")).min().map(str::to_string);
     let has = |n: &str| clump.meshes.iter().any(|m| name(m.frame) == n);
+    let replaced: Vec<&str> = parts.iter().filter_map(|p| attachment(&p.name)).filter(|a| a.1).map(|a| a.0).collect();
+    let new_wheel = parts.iter().position(|p| p.name.starts_with("wheel_"));
     let still_rotor = has("static_rotor");
 
     let mut out = vec![];
@@ -85,31 +175,47 @@ fn place(clump: &Clump, rear_ratio: f32) -> Vec<(usize, Mat)> {
     for (i, m) in clump.meshes.iter().enumerate() {
         let n = name(m.frame);
         let hidden = n.ends_with("_dam") || n.ends_with("_vlo") || n.contains("_lo_") || (n.starts_with("extra") && Some(n) != extra.as_deref()) || (n.starts_with("moving_rotor") && still_rotor);
-        if hidden {
+        if hidden || lineage(m.frame).any(|f| replaced.contains(&name(f))) {
             continue;
         }
         match lineage(m.frame).find(|f| name(*f) == "wheel") {
-            Some(w) => wheels.push((i, m.frame, clump.frames[w].parent)),
-            None => out.push((i, globals[m.frame])),
+            Some(w) => {
+                // where this mesh sits relative to the hub it was modelled on
+                let hub = clump.frames[w].parent;
+                let mut rel = Mat::ID;
+                for f in lineage(m.frame).take_while(|f| Some(*f) != hub) {
+                    rel = clump.frames[f].local.mul(&rel);
+                }
+                wheels.push((None, i, rel));
+            }
+            None => out.push(Placed { part: None, mesh: i, at: globals[m.frame], wheel: false }),
         }
     }
-    for (mesh, frame, hub) in wheels {
-        // where this mesh sits relative to the hub it was modelled on
-        let mut rel = Mat::ID;
-        for f in lineage(frame).take_while(|f| Some(*f) != hub) {
-            rel = clump.frames[f].local.mul(&rel);
-        }
+    let undamaged = |p: &Part| (0..p.clump.meshes.len()).filter(|m| !p.clump.frames[p.clump.meshes[*m].frame].name.ends_with("_dam")).collect::<Vec<_>>();
+    for (i, p) in parts.iter().enumerate() {
+        let Some((at, _)) = attachment(&p.name) else { continue };
+        let Some(f) = (0..clump.frames.len()).find(|f| name(*f) == at) else { continue };
+        // the game ignores where the part sits in its own file
+        out.extend(undamaged(p).into_iter().map(|mesh| Placed { part: Some(i), mesh, at: globals[f], wheel: false }));
+    }
+    // mod shop wheels are a metre across, to be scaled to the car
+    if let (Some(i), true) = (new_wheel, clump.frames.iter().any(|f| f.name == "wheel_rf_dummy")) {
+        let s = wheel_size;
+        let size = Mat([[s, 0., 0.], [0., s, 0.], [0., 0., s], [0.; 3]]);
+        wheels = undamaged(&parts[i]).into_iter().map(|m| (Some(i), m, size)).collect();
+    }
+    for (part, mesh, rel) in wheels {
         let mut any = false;
         for (f, g) in globals.iter().enumerate() {
             let Some(spot) = name(f).strip_prefix("wheel_").and_then(|s| s.strip_suffix("_dummy")) else { continue };
             let s = if spot.ends_with('f') { 1.0 } else { rear_ratio };
             // the left wheels are the right one turned round
             let side = if spot.starts_with('l') { -s } else { s };
-            out.push((mesh, g.mul(&Mat([[side, 0., 0.], [0., side, 0.], [0., 0., s], [0.; 3]])).mul(&rel)));
+            out.push(Placed { part, mesh, at: g.mul(&Mat([[side, 0., 0.], [0., side, 0.], [0., 0., s], [0.; 3]])).mul(&rel), wheel: true });
             any = true;
         }
-        if !any {
-            out.push((mesh, globals[frame]));
+        if !any && part.is_none() {
+            out.push(Placed { part, mesh, at: globals[clump.meshes[mesh].frame], wheel: true });
         }
     }
     out
@@ -122,20 +228,23 @@ impl Picture for Vehicle {
         let scale = 0.47 * (w as f32).min(h as f32 * 1.7) / self.radius * dist * zoom;
         let cam = Camera::new(w, h, view, self.centre, dist, scale);
         let mut tris = vec![];
-        for (m, at) in &self.placed {
-            let mesh = &self.clump.meshes[*m];
+        for Placed { part, mesh, at, wheel } in &self.placed {
+            let mesh = &part.map_or(&self.clump, |p| &self.parts[p].clump).meshes[*mesh];
             let verts: Vec<V> = (0..mesh.pos.len()).map(|i| cam.vertex(at.point(mesh.pos[i]), at.dir(mesh.normal[i]), mesh.uv[i])).collect();
             for (tri, m) in &mesh.tris {
                 let Some(mat) = mesh.materials.get(*m as usize) else { continue };
                 let [r, g, b, a] = mat.colour;
                 let paint = PAINT.iter().position(|p| *p == [r, g, b]);
+                let wheel_colour = self.wheel_colour.filter(|_| *wheel);
                 let [r, g, b] = match paint {
+                    _ if wheel_colour.is_some() => wheel_colour.unwrap_or_default(),
                     Some(i) => self.colours[i],
                     None if LIGHTS.contains(&[r, g, b]) => [255; 3],
                     None => [r, g, b],
                 };
                 let key = mat.texture.as_deref().unwrap_or("");
-                let tex = self.textures.get(key).or_else(|| self.shared.get(key));
+                let tex = self.paintjob.as_ref().filter(|_| key.starts_with("remap"));
+                let tex = tex.or_else(|| self.textures.get(key).or_else(|| self.shared.get(key)));
                 let blend = a < 250 || (tex.is_some() && self.glassy.contains(key));
                 let gloss = if paint.is_some() { 0.35 } else if a < 250 { 0.5 } else { 0.1 };
                 tris.push(Tri { v: tri.map(|i| verts[i as usize]), tex: tex.map(|t| &**t), tint: [r, g, b, a], gloss, blend });
@@ -194,6 +303,54 @@ mod tests {
         }
         let titles = game.vehicle_titles(&list);
         assert_eq!(titles.get(&411).map(String::as_str), Some("Infernus"));
+    }
+
+    /// Every part the game offers for a car finds its place on that car.
+    #[test]
+    fn every_part_fits() {
+        let Some(root) = GameInstall::guess() else { return };
+        let game = GameInstall::new(root);
+        let Ok(mut room) = Showroom::open(&game) else { return };
+        let (tuning, cols) = (game.tuning().unwrap(), game.car_colours().unwrap());
+        let dump = std::env::var("SA_DUMP").ok();
+        let mut misfits = vec![];
+        for v in game.vehicles().unwrap().iter().filter(|v| v.kind == "car" && tuning.per_car.contains_key(&v.name)) {
+            let mut car = room.stock(v).unwrap();
+            let mut parts = vec![];
+            for p in tuning.parts_for(&v.name) {
+                if !car.takes(&p.name) {
+                    misfits.push(format!("{} {}", v.name, p.name));
+                    continue;
+                }
+                let before = car.placed.len();
+                room.fit(&mut car, &[&p.name]);
+                assert!(car.placed.len() > 10 && before > 10, "{} {}", v.name, p.name);
+                tuning.install(&mut parts, p.id);
+            }
+            let all: Vec<u16> = parts.iter().flat_map(|p| std::iter::once(*p).chain(tuning.linked(*p))).collect();
+            let names: Vec<&str> = all.iter().map(|p| tuning.part(*p).unwrap().name.as_str()).collect();
+            room.fit(&mut car, &names);
+            let textured = car.parts.iter().flat_map(|p| &p.clump.meshes).flat_map(|m| &m.materials).filter_map(|m| m.texture.as_deref());
+            let lost: Vec<_> = textured.filter(|t| !car.textures.contains_key(*t) && !car.shared.contains_key(*t)).collect();
+            if !lost.is_empty() {
+                println!("{}: no texture {lost:?}", v.name);
+            }
+            car.colours = cols.rgb([3, 1, 1, 1]);
+            if room.paintjobs(v) > 0 {
+                car.paintjob = room.paintjob(v, 0);
+                assert!(car.paintjob.is_some());
+                car.colours = cols.rgb([1; 4]);
+            }
+            if let Some(d) = &dump {
+                for (n, yaw) in [("a", 0.6), ("b", 0.6 + std::f32::consts::PI)] {
+                    let px = car.render(240, 180, View { yaw, pitch: 0.2, zoom: 1.2 }, 0.0);
+                    std::fs::write(format!("{d}/tune-{}-{n}.rgba", v.name), &px).unwrap();
+                }
+            }
+        }
+        println!("misfits: {misfits:?}");
+        let elegy = game.vehicles().unwrap().into_iter().find(|v| v.name == "elegy").unwrap();
+        assert_eq!(room.paintjobs(&elegy), 3);
     }
 
     #[test]

@@ -141,7 +141,7 @@ The launcher's Character tab shows your character in 3D, read from your own game
 
 ## Vehicles and vehicle mods
 
-The launcher's Vehicles tab shows every vehicle in 3D. Pick its colours and **Save to garage**, then spawn it in the game from F7 → garage.
+The launcher's Vehicles tab shows every vehicle in 3D. Choose its colours, paint job, parts, wheels and performance, give it a name and **Save to garage**, then spawn it in the game from F7 → garage. Click a car under My garage to see it as saved and change it.
 
 **Custom vehicles:** drop a San Andreas vehicle mod (.zip, .7z, .rar, or its .dff and .txd) on that tab. Each takes the place of a normal vehicle; if its files are named after one it's used straight away, otherwise choose which. Changes take effect the next time the game starts.
 

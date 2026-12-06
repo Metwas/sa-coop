@@ -38,6 +38,9 @@ pub struct VehicleModel {
     /// rear wheel size compared to the front
     #[serde(default)]
     pub rear_wheel_ratio: f32,
+    /// front wheel diameter, metres
+    #[serde(default)]
+    pub wheel_size: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -128,6 +131,7 @@ pub fn parse_vehicles(text: &str) -> Vec<VehicleModel> {
                 txd: text(2),
                 kind: text(3),
                 title_key: text(5),
+                wheel_size: size(12).unwrap_or(0.7),
                 rear_wheel_ratio: size(12).zip(size(13)).map_or(1.0, |(front, rear)| rear / front),
             })
         })
@@ -656,9 +660,15 @@ fn part_label(id: u16, name: &str) -> String {
     } else {
         "Custom"
     };
-    let side = if t.contains(&"l") && t[0] == "wg" { " (L)" } else if t.contains(&"r") && t[0] == "wg" { " (R)" } else { "" };
-    let detail = t.last().copied().unwrap_or("");
-    format!("{style} {detail}{side} #{id}")
+    let what = match (t[0], t.last().copied()) {
+        ("bntl" | "bntr", Some("ov")) => return "Oval".into(),
+        ("bntl" | "bntr", Some("sq")) => return "Square".into(),
+        ("fbb", _) => "Front ",
+        ("bbb", _) => "Rear ",
+        _ => "",
+    };
+    let number = name.chars().last().filter(char::is_ascii_digit).map(|c| format!(" {c}")).unwrap_or_default();
+    format!("{what}{style}{number}")
 }
 
 impl TuningData {
@@ -770,6 +780,17 @@ impl TuningData {
         ids.iter().filter_map(|&id| self.part(id)).collect()
     }
 
+    /// Where on the car a part goes; each place takes one part.
+    pub fn slot(&self, id: u16) -> &str {
+        self.part(id).map_or("", |p| p.name.split('_').next().unwrap_or(""))
+    }
+
+    /// Put a part on in place of whatever is there.
+    pub fn install(&self, parts: &mut Vec<u16>, id: u16) {
+        parts.retain(|p| self.slot(*p) != self.slot(id));
+        parts.push(id);
+    }
+
     pub fn linked(&self, id: u16) -> Option<u16> {
         self.links.iter().find(|(l, _)| *l == id).map(|(_, r)| *r)
     }
@@ -787,6 +808,16 @@ impl GameInstall {
 #[cfg(test)]
 mod tuning_tests {
     use super::*;
+
+    #[test]
+    fn one_part_per_place() {
+        let d = TuningData::parse("objs\n1, spl_a, x\n2, spl_b, x\n3, fbb_x, x\n4, bbb_x, x\nend", "", "");
+        let mut on = vec![];
+        for id in [1, 3, 4, 2] {
+            d.install(&mut on, id);
+        }
+        assert_eq!(on, [3, 4, 2]);
+    }
 
     #[test]
     fn road_graph_respects_one_way_roads() {

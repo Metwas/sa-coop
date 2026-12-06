@@ -829,8 +829,12 @@ impl Sync {
                 self.menu.notify("Spawned: tap F");
             }
             A::GarageDelete(i) => {
-                if i < self.garage.len() {
-                    let g = self.garage.remove(i);
+                let Some(g) = self.garage.get(i).cloned() else { return };
+                // as it is on disk now: the launcher edits it too
+                self.garage = load_garage();
+                self.garage_page = None;
+                if self.garage.get(i) == Some(&g) {
+                    self.garage.remove(i);
                     save_garage(&self.garage);
                     self.garage_page = None;
                     self.menu.notify(format!("Deleted {}", g.name));
@@ -1521,12 +1525,7 @@ impl Sync {
                     t.parts.retain(|p| *p != id);
                     "Part removed".into()
                 } else {
-                    // one part per slot: replace whatever is in this category
-                    let cat = data.part(id).map(|p| p.category).unwrap_or("Extras");
-                    if cat != "Extras" {
-                        t.parts.retain(|p| data.part(*p).map(|q| q.category) != Some(cat));
-                    }
-                    t.parts.push(id);
+                    data.install(&mut t.parts, id);
                     format!("Installed {}", data.part(id).map(|p| p.label.as_str()).unwrap_or("part"))
                 }
             }

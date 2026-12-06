@@ -1,16 +1,17 @@
-//! The Vehicles tab: every vehicle in 3D, paint, the garage, and custom
-//! vehicle mods.
+//! The Vehicles tab: every vehicle in 3D, paint and tuning, the garage, and
+//! custom vehicle mods.
 
 use crate::theme;
 use crate::viewer::Turntable;
 use eframe::egui::{self, Color32, RichText};
-use gamedata::model::vehicle::{Showroom, Vehicle};
+use gamedata::model::vehicle::{self, Showroom, Vehicle};
 use gamedata::model::{Picture, View};
 use gamedata::vehicle_mods::{self, VehicleMod};
-use gamedata::{CarColours, GameInstall, VehicleModel};
-use protocol::SavedVehicle;
+use gamedata::{CarColours, GameInstall, TuningData, VehicleModel};
+use protocol::{SavedVehicle, Tuning};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 const KINDS: [(&str, &[&str]); 6] = [
     ("All", &[]),
@@ -36,9 +37,12 @@ struct Loaded {
     list: Vec<VehicleModel>,
     titles: HashMap<u16, String>,
     colours: CarColours,
+    tuning: TuningData,
     mods: Vec<VehicleMod>,
     /// None: the file is there but unreadable, so leave it alone
     garage: Option<Vec<SavedVehicle>>,
+    /// when the garage file last changed (the game saves to it too)
+    garage_time: Option<SystemTime>,
 }
 
 pub struct VehiclesTab {
@@ -47,9 +51,18 @@ pub struct VehiclesTab {
     kind: usize,
     pick: Pick,
     shown: Option<Pick>,
+    /// model id of what's shown
+    shown_target: Option<u16>,
     vehicle: Option<Vehicle>,
     paint: [u8; 4],
-    /// which of the two paints the palette sets
+    tuning: Tuning,
+    /// name it will have in the garage
+    name: String,
+    /// the garage car being changed, as it was saved
+    editing: Option<SavedVehicle>,
+    /// a garage car to bring into the viewer
+    open: Option<SavedVehicle>,
+    /// what the palette colours: main, second, wheels
     painting: usize,
     message: Option<Result<String, String>>,
     turntable: Turntable,
@@ -67,6 +80,8 @@ impl Loaded {
             showroom: Showroom::open(game).map_err(|e| e.to_string()),
             mods: vehicle_mods::scan(&game.root, &list),
             garage: read_garage(&game.root),
+            garage_time: garage_time(&game.root),
+            tuning: game.tuning().unwrap_or_default(),
             colours: game.car_colours().unwrap_or_default(),
             list,
             titles,
@@ -117,6 +132,15 @@ fn garage_file(root: &Path) -> PathBuf {
     root.join("sa-coop/garage.json")
 }
 
+fn garage_time(root: &Path) -> Option<SystemTime> {
+    garage_file(root).metadata().ok()?.modified().ok()
+}
+
+/// What the game's menu can show.
+fn clean_name(name: &str) -> String {
+    name.chars().filter(|c| c.is_ascii_alphanumeric() || " -_.'()!".contains(*c)).take(20).collect::<String>().trim().to_string()
+}
+
 fn read_garage(root: &Path) -> Option<Vec<SavedVehicle>> {
     match std::fs::read(garage_file(root)) {
         Ok(b) => serde_json::from_slice(&b).ok(),
@@ -143,8 +167,13 @@ impl VehiclesTab {
             kind: 0,
             pick: Pick::Stock(411), // Infernus
             shown: None,
+            shown_target: None,
             vehicle: None,
             paint: [0; 4],
+            tuning: Tuning::default(),
+            name: String::new(),
+            editing: None,
+            open: None,
             painting: 0,
             message: None,
             turntable: Turntable::new(View { yaw: 0.6, pitch: 0.2, zoom: 1.0 }, false),
@@ -155,8 +184,20 @@ impl VehiclesTab {
     pub fn opened(&mut self) {
         if let Some(l) = &mut self.loaded {
             l.mods = vehicle_mods::scan(&l.root, &l.list);
-            l.garage = read_garage(&l.root);
             self.shown = None;
+        }
+    }
+
+    /// Pick up cars saved in the game.
+    fn refresh_garage(&mut self) {
+        let Some(l) = &mut self.loaded else { return };
+        let time = garage_time(&l.root);
+        if time != l.garage_time {
+            l.garage_time = time;
+            l.garage = read_garage(&l.root);
+            // the car being changed has gone: it can still be saved as a new one
+            let kept = |e: &SavedVehicle| l.garage.as_ref().is_none_or(|g| g.contains(e));
+            self.editing = self.editing.take().filter(kept);
         }
     }
 
@@ -166,9 +207,11 @@ impl VehiclesTab {
             self.shown = None;
         }
         self.take_dropped(ui);
+        self.refresh_garage();
         self.show_pick();
         egui::Panel::left("vehicle_list").default_size(230.0).resizable(true).show(ui, |ui| self.ui_list(ui));
         egui::Panel::right("vehicle_options").default_size(300.0).min_size(260.0).resizable(true).show(ui, |ui| {
+            egui::Panel::bottom("vehicle_save").show(ui, |ui| self.ui_save(ui));
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.ui_options(ui));
         });
         egui::CentralPanel::default().show(ui, |ui| {
@@ -180,32 +223,67 @@ impl VehiclesTab {
         });
     }
 
-    /// Load what's picked, in the first colours it's sold in.
+    /// Load what's picked: a garage car as it was saved, anything else standard
+    /// in the first colours it's sold in.
     fn show_pick(&mut self) {
         let Some(l) = &mut self.loaded else { return };
-        if self.shown.as_ref() != Some(&self.pick) {
-            // keep the paint when it's only being reloaded or swapped for its mod
-            let changed = self.shown.as_ref().is_some_and(|s| l.target(s).map(|v| v.id) != l.target(&self.pick).map(|v| v.id)) || self.vehicle.is_none();
-            self.vehicle = l.model(&self.pick);
-            if changed {
-                let first = l.target(&self.pick).and_then(|v| l.colours.stock(&v.name).first().copied());
-                self.paint = first.unwrap_or([1, 1, 0, 0]);
-            }
-            self.shown = Some(self.pick.clone());
-            self.repaint();
+        let saved = self.open.take();
+        if let Some(s) = &saved {
+            let custom = l.by_id(s.model).and_then(|v| l.replaced_by(v)).map(|m| m.name.clone());
+            self.pick = custom.map_or(Pick::Stock(s.model), Pick::Mod);
+            self.message = None;
         }
+        if self.shown.as_ref() == Some(&self.pick) && saved.is_none() {
+            return;
+        }
+        self.vehicle = l.model(&self.pick);
+        let target = l.target(&self.pick);
+        if let Some(s) = saved {
+            self.paint = [s.colors[0], s.colors[1], 0, 0];
+            self.tuning = s.tuning.clone();
+            self.name = s.name.clone();
+            self.editing = Some(s);
+        } else if target.map(|v| v.id) != self.shown_target || self.shown.is_none() && self.name.is_empty() {
+            // (a vehicle swapped for the mod that replaces it keeps its tuning)
+            let first = target.and_then(|v| l.colours.stock(&v.name).first().copied());
+            self.paint = first.unwrap_or([1, 1, 0, 0]);
+            self.tuning = Tuning::default();
+            self.editing = None;
+            self.name = target.map(|v| l.title(v)).unwrap_or_default();
+        }
+        self.shown_target = target.map(|v| v.id);
+        self.shown = Some(self.pick.clone());
+        self.refit();
     }
 
-    fn repaint(&mut self) {
-        if let (Some(v), Some(l)) = (&mut self.vehicle, &self.loaded) {
-            v.colours = l.colours.rgb(self.paint);
-        }
+    /// Put the chosen paint and parts on the vehicle in the viewer.
+    fn refit(&mut self) {
         self.turntable.redraw();
+        let (Some(car), Some(l)) = (&mut self.vehicle, &mut self.loaded) else { return };
+        car.colours = l.colours.rgb(self.paint);
+        car.wheel_colour = self.tuning.wheel_colour.map(|c| l.colours.rgb([c; 4])[0]);
+        let target = l.target(&self.pick).cloned();
+        let own = match &self.pick {
+            Pick::Mod(n) => l.mods.iter().find(|m| m.name == *n),
+            Pick::Stock(_) => None,
+        };
+        let job = self.tuning.paintjob;
+        let own = job.and_then(|j| own?.paintjobs().into_iter().find(|p| p.0 == j).and_then(|p| std::fs::read(p.1).ok()));
+        let Ok(room) = &mut l.showroom else { return };
+        car.paintjob = match own {
+            Some(txd) => vehicle::paintjob(&txd),
+            None => job.zip(target.as_ref()).and_then(|(j, v)| room.paintjob(v, j)),
+        };
+        let data = &l.tuning;
+        let all = self.tuning.parts.iter().flat_map(|p| std::iter::once(*p).chain(data.linked(*p)));
+        let names: Vec<&str> = all.filter_map(|p| data.part(p)).map(|p| p.name.as_str()).collect();
+        room.fit(car, &names);
     }
 
     fn ui_list(&mut self, ui: &mut egui::Ui) {
         let Some(l) = &self.loaded else { return };
         ui.heading("Vehicles");
+        let mut remove = None;
         ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("search…"));
         egui::ComboBox::from_id_salt("vehicle_kind").selected_text(KINDS[self.kind].0).width(180.0).show_ui(ui, |ui| {
             for (i, (name, _)) in KINDS.iter().enumerate() {
@@ -215,6 +293,31 @@ impl VehiclesTab {
         let f = self.filter.to_lowercase();
         let hit = |text: &str| f.is_empty() || text.to_lowercase().contains(&f);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            match &l.garage {
+                None => {
+                    ui.colored_label(theme::WARN, "garage.json can't be read");
+                    ui.separator();
+                }
+                Some(g) if !g.is_empty() => {
+                    ui.label(RichText::new("My garage").strong());
+                    for s in g.iter().filter(|s| hit(&s.name)) {
+                        ui.horizontal(|ui| {
+                            let extras = if s.tuning == Tuning::default() { "" } else { "  🔧" };
+                            if ui.selectable_label(self.editing.as_ref() == Some(s), format!("{}{extras}", s.name)).clicked() {
+                                self.open = Some(s.clone());
+                                ui.ctx().request_repaint();
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("✕").on_hover_text("Double-click to remove from the garage").double_clicked() {
+                                    remove = Some(s.clone());
+                                }
+                            });
+                        });
+                    }
+                    ui.separator();
+                }
+                _ => {}
+            }
             let mods: Vec<&VehicleMod> = l.mods.iter().filter(|m| hit(&m.name)).collect();
             if !mods.is_empty() {
                 ui.label(RichText::new("Custom vehicles").strong());
@@ -234,10 +337,87 @@ impl VehiclesTab {
                 }
                 let star = if l.replaced_by(v).is_some() { "  ⭐" } else { "" };
                 if ui.selectable_label(self.pick == Pick::Stock(v.id), format!("{title}{star}")).on_hover_text(format!("{} · {}", v.id, v.name)).clicked() {
+                    if self.editing.is_some() {
+                        // from a garage car to a standard one
+                        (self.shown, self.shown_target, self.editing) = (None, None, None);
+                    }
                     self.pick = Pick::Stock(v.id);
                 }
             }
         });
+        if let Some(gone) = remove {
+            self.change_garage(format!("Removed {}", gone.name), |g| {
+                if let Some(i) = g.iter().position(|s| *s == gone) {
+                    g.remove(i);
+                }
+            });
+        }
+    }
+
+    fn change_garage(&mut self, done: String, change: impl FnOnce(&mut Vec<SavedVehicle>)) -> bool {
+        let Some(l) = &mut self.loaded else { return false };
+        let saved = edit_garage(&l.root, change);
+        let ok = saved.is_ok();
+        self.message = Some(saved.map(|g| {
+            l.garage = Some(g);
+            l.garage_time = garage_time(&l.root);
+            done
+        }));
+        ok
+    }
+
+    /// Name and save buttons, always in view.
+    fn ui_save(&mut self, ui: &mut egui::Ui) {
+        let Some(l) = &self.loaded else { return };
+        let target = l.target(&self.pick).filter(|v| !matches!(v.kind.to_lowercase().as_str(), "train" | "trailer"));
+        let Some(v) = target else { return };
+        let (model, title, can) = (v.id, l.title(v), l.garage.is_some());
+        let count = l.garage.iter().flatten().filter(|s| s.model == model).count();
+        ui.add_space(6.0);
+        if let Some(m) = &self.message {
+            match m {
+                Ok(t) => ui.colored_label(theme::GOOD, t),
+                Err(t) => ui.colored_label(theme::BAD, t),
+            };
+        }
+        ui.horizontal(|ui| {
+            ui.label("Name");
+            ui.add(egui::TextEdit::singleline(&mut self.name).char_limit(20).desired_width(f32::INFINITY));
+        });
+        let typed = clean_name(&self.name);
+        let mut name = if typed.is_empty() { title.clone() } else { typed };
+        let car = |name: &str| SavedVehicle { name: name.to_string(), model, colors: [self.paint[0], self.paint[1]], tuning: self.tuning.clone() };
+        let (mut update, mut add) = (false, false);
+        ui.horizontal(|ui| {
+            if let Some(old) = &self.editing {
+                let changed = car(&name) != *old;
+                update = ui.add_enabled(can && changed, theme::primary("Save changes")).clicked();
+                add = ui.add_enabled(can, egui::Button::new("Save as new")).clicked();
+            } else {
+                add = ui.add_enabled(can, theme::primary("Save to garage")).clicked();
+            }
+        });
+        ui.add_space(6.0);
+        if !update && !add {
+            return;
+        }
+        // don't fill the list with the same name
+        if add && count > 0 && (name == title || self.editing.as_ref().is_some_and(|e| e.name == name)) {
+            name = format!("{} {}", name.chars().take(17).collect::<String>().trim_end(), count + 1);
+        }
+        let new = car(&name);
+        let old = self.editing.clone().filter(|_| update);
+        let to_save = new.clone();
+        let ok = self.change_garage(format!("Saved {name}. In the game: F7, then the garage menu."), move |g| {
+            match old.and_then(|o| g.iter().position(|s| *s == o)) {
+                Some(i) => g[i] = to_save,
+                None => g.push(to_save),
+            }
+        });
+        if ok {
+            self.name = name;
+            self.editing = Some(new);
+        }
     }
 
     fn ui_options(&mut self, ui: &mut egui::Ui) {
@@ -259,7 +439,8 @@ impl VehiclesTab {
         if let Pick::Mod(n) = self.pick.clone() {
             self.ui_mod(ui, &n);
         }
-        if let Some(m) = &self.message {
+        // (what can be saved shows messages by the save button)
+        if let (Some(m), None) = (&self.message, &target) {
             match m {
                 Ok(t) => ui.colored_label(theme::GOOD, t),
                 Err(t) => ui.colored_label(theme::BAD, t),
@@ -267,8 +448,10 @@ impl VehiclesTab {
         }
         ui.add_space(6.0);
         self.ui_paint(ui, target.as_ref());
-        ui.add_space(6.0);
-        self.ui_garage(ui, target.as_ref());
+        if let Some(v) = target.filter(|v| !matches!(v.kind.to_lowercase().as_str(), "train" | "trailer")) {
+            ui.add_space(6.0);
+            self.ui_tuning(ui, &v);
+        }
         ui.add_space(6.0);
         self.ui_mods_folder(ui);
     }
@@ -276,6 +459,11 @@ impl VehiclesTab {
     fn ui_paint(&mut self, ui: &mut egui::Ui, target: Option<&VehicleModel>) {
         let Some(l) = &self.loaded else { return };
         let mut paint = self.paint;
+        let mut wheels = self.tuning.wheel_colour;
+        let has_wheels = target.is_some_and(|v| matches!(v.kind.to_lowercase().as_str(), "car" | "mtruck" | "quad"));
+        if !has_wheels {
+            self.painting = self.painting.min(1);
+        }
         let swatch = |ui: &mut egui::Ui, rgb: [u8; 3], size: f32, on: bool| {
             let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::click());
             let edge = if on || resp.hovered() { egui::Stroke::new(2.0, theme::ACCENT) } else { ui.visuals().widgets.noninteractive.bg_stroke };
@@ -284,8 +472,9 @@ impl VehiclesTab {
         };
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
-                for (i, name) in ["Main colour", "Second colour"].into_iter().enumerate() {
-                    if swatch(ui, l.colours.rgb(paint)[i], 18.0, self.painting == i) | ui.selectable_label(self.painting == i, name).clicked() {
+                for (i, name) in ["Main", "Second", "Wheels"].into_iter().enumerate().take(if has_wheels { 3 } else { 2 }) {
+                    let rgb = if i < 2 { l.colours.rgb(paint)[i] } else { wheels.map_or([150; 3], |c| l.colours.rgb([c; 4])[0]) };
+                    if swatch(ui, rgb, 18.0, self.painting == i) | ui.selectable_label(self.painting == i, name).clicked() {
                         self.painting = i;
                     }
                 }
@@ -294,11 +483,21 @@ impl VehiclesTab {
             ui.spacing_mut().interact_size.y = 17.0;
             ui.horizontal_wrapped(|ui| {
                 for (i, rgb) in l.colours.palette.iter().enumerate().take(127) {
-                    if swatch(ui, *rgb, 17.0, paint[self.painting] as usize == i) {
-                        paint[self.painting] = i as u8;
+                    let now = if self.painting < 2 { Some(paint[self.painting]) } else { wheels };
+                    if swatch(ui, *rgb, 17.0, now == Some(i as u8)) {
+                        match self.painting {
+                            2 => wheels = Some(i as u8),
+                            n => paint[n] = i as u8,
+                        }
                     }
                 }
             });
+            if self.painting == 2 && wheels.is_some() {
+                ui.add_space(6.0);
+                if ui.button("Standard wheel colour").clicked() {
+                    wheels = None;
+                }
+            }
             let sets = target.map(|v| l.colours.stock(&v.name)).unwrap_or(&[]);
             if sets.len() > 1 {
                 ui.add_space(6.0);
@@ -314,81 +513,108 @@ impl VehiclesTab {
                 });
             }
         });
-        if paint != self.paint {
+        if paint != self.paint || wheels != self.tuning.wheel_colour {
             self.paint = paint;
-            self.repaint();
+            self.tuning.wheel_colour = wheels;
+            self.refit();
         }
     }
 
-    fn ui_garage(&mut self, ui: &mut egui::Ui, target: Option<&VehicleModel>) {
-        let Some(l) = &mut self.loaded else { return };
-        let mut remove = None;
+    /// Paint jobs, parts and performance: what the mod shops and F7 menu offer.
+    fn ui_tuning(&mut self, ui: &mut egui::Ui, v: &VehicleModel) {
+        let Some(l) = &self.loaded else { return };
+        let data = &l.tuning;
+        let mut t = self.tuning.clone();
+        let mut paint = self.paint;
+        let mut jobs = l.showroom.as_ref().map_or(0, |r| r.paintjobs(v));
+        if let Pick::Mod(n) = &self.pick {
+            let own = l.mods.iter().find(|m| m.name == *n).and_then(|m| m.paintjobs().iter().map(|p| p.0 + 1).max());
+            jobs = jobs.max(own.unwrap_or(0));
+        }
+        let car = self.vehicle.as_ref();
+        let parts: Vec<_> = if v.kind.eq_ignore_ascii_case("car") { data.parts_for(&v.name).into_iter().filter(|p| car.is_none_or(|c| c.takes(&p.name))).collect() } else { vec![] };
+
         theme::card(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(RichText::new("My garage").strong());
-            let drivable = target.filter(|v| !matches!(v.kind.to_lowercase().as_str(), "train" | "trailer"));
-            let button = ui.add_enabled(drivable.is_some() && l.garage.is_some(), theme::primary("Save to garage"));
-            if let (true, Some(v)) = (button.clicked(), drivable) {
-                let title = l.title(v);
-                let (model, colors) = (v.id, [self.paint[0], self.paint[1]]);
-                let mut label = String::new();
-                let saved = edit_garage(&l.root, |g| {
-                    let n = g.iter().filter(|s| s.model == model).count() + 1;
-                    label = if n > 1 { format!("{title} {n}") } else { title };
-                    g.push(SavedVehicle { name: label.clone(), model, colors, tuning: Default::default() });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Customise").strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if t != Tuning::default() && ui.small_button("Reset").clicked() {
+                        t = Tuning::default();
+                    }
                 });
-                self.message = Some(saved.map(|g| {
-                    l.garage = Some(g);
-                    format!("Saved {label}. In the game: F7, then the garage menu.")
-                }));
-            }
-            match &l.garage {
-                None => {
-                    ui.colored_label(theme::WARN, "garage.json can't be read");
-                }
-                Some(g) if g.is_empty() => {
-                    ui.weak("Nothing saved yet.");
-                }
-                Some(g) => {
-                    for (i, s) in g.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            let extras = if s.tuning == Default::default() { "" } else { "  🔧" };
-                            if ui.selectable_label(false, format!("{}{extras}", s.name)).on_hover_text("Show it").clicked() {
-                                self.pick = Pick::Stock(s.model);
-                                self.shown = None;
-                                self.vehicle = None;
-                                self.paint = [s.colors[0], s.colors[1], 0, 0];
-                                remove = None;
+            });
+            egui::Grid::new("tuning").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                if jobs > 0 {
+                    ui.label("Paint job");
+                    let name = |j: Option<u8>| j.map_or("None".to_string(), |j| format!("Paint job {}", j + 1));
+                    egui::ComboBox::from_id_salt("paintjob").selected_text(name(t.paintjob)).width(150.0).show_ui(ui, |ui| {
+                        for j in std::iter::once(None).chain((0..jobs).map(Some)) {
+                            if ui.selectable_label(t.paintjob == j, name(j)).clicked() && t.paintjob != j {
+                                t.paintjob = j;
+                                if j.is_some() {
+                                    // the paint tints it: white shows it as designed
+                                    paint = [1, 1, paint[2], paint[3]];
+                                }
                             }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("✕").on_hover_text("Double-click to remove from the garage").double_clicked() {
-                                    remove = Some((i, s.clone()));
+                        }
+                    });
+                    ui.end_row();
+                }
+                // one row for each place a part goes
+                for &cat in gamedata::PART_CATEGORIES {
+                    let mut slots: Vec<&str> = parts.iter().filter(|p| p.category == cat).map(|p| data.slot(p.id)).collect();
+                    slots.sort();
+                    slots.dedup();
+                    for slot in slots {
+                        let choices: Vec<_> = parts.iter().filter(|p| data.slot(p.id) == slot).collect();
+                        if cat == "Extras" {
+                            let p = choices[0];
+                            ui.label(&p.label);
+                            let mut on = t.parts.contains(&p.id);
+                            if ui.checkbox(&mut on, "").changed() {
+                                t.parts.retain(|x| *x != p.id);
+                                if on {
+                                    data.install(&mut t.parts, p.id);
+                                }
+                            }
+                        } else {
+                            ui.label(match slot {
+                                "fbb" => "Front bullbar",
+                                "bbb" => "Rear bullbar",
+                                _ => cat,
+                            });
+                            let now = choices.iter().find(|p| t.parts.contains(&p.id)).map(|p| p.id);
+                            let label = |id: Option<u16>| id.and_then(|i| data.part(i)).map_or("Standard", |p| p.label.as_str());
+                            egui::ComboBox::from_id_salt(("part", slot)).selected_text(label(now)).width(150.0).height(400.0).show_ui(ui, |ui| {
+                                for id in std::iter::once(None).chain(choices.iter().map(|p| Some(p.id))) {
+                                    if ui.selectable_label(now == id, label(id)).clicked() {
+                                        t.parts.retain(|p| data.slot(*p) != slot);
+                                        t.parts.extend(id);
+                                    }
                                 }
                             });
-                        });
+                        }
+                        ui.end_row();
                     }
                 }
-            }
-        });
-        // a saved car shows in its own colours, not the showroom's
-        if self.vehicle.is_none() && self.shown.is_none() {
-            self.vehicle = l.model(&self.pick);
-            self.shown = Some(self.pick.clone());
-            if let Some(v) = &mut self.vehicle {
-                v.colours = l.colours.rgb(self.paint);
-            }
-            self.turntable.redraw();
-        }
-        if let Some((i, gone)) = remove {
-            let saved = edit_garage(&l.root, |g| {
-                if g.get(i) == Some(&gone) {
-                    g.remove(i);
+                for (name, stage) in [("Engine", &mut t.engine), ("Brakes", &mut t.brakes)] {
+                    ui.label(name);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for (i, n) in ["Stock", "1", "2", "3"].into_iter().enumerate() {
+                            ui.selectable_value(stage, i as u8, n);
+                        }
+                    });
+                    ui.end_row();
                 }
             });
-            self.message = Some(saved.map(|g| {
-                l.garage = Some(g);
-                format!("Removed {}", gone.name)
-            }));
+            ui.checkbox(&mut t.bulletproof_tyres, "Bulletproof tyres");
+            ui.checkbox(&mut t.armour, "Armoured (bullet, fire and blast proof)");
+        });
+        if t != self.tuning || paint != self.paint {
+            (self.tuning, self.paint) = (t, paint);
+            self.refit();
         }
     }
 
