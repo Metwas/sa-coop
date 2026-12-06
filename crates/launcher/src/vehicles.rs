@@ -629,7 +629,10 @@ impl VehiclesTab {
         theme::card(ui, |ui| {
             ui.set_min_width(ui.available_width());
             changed |= ui.checkbox(&mut m.enabled, "Use in the game").changed();
-            ui.horizontal(|ui| {
+            if let Some(from) = &m.shared_by {
+                ui.weak(format!("Shared by {from}, through the server."));
+            }
+            ui.add_enabled_ui(m.shared_by.is_none(), |ui| ui.horizontal(|ui| {
                 ui.label("Replaces");
                 let now = m.replaces.as_ref().and_then(|r| l.list.iter().find(|v| v.name.eq_ignore_ascii_case(r)));
                 egui::ComboBox::from_id_salt("replaces").selected_text(now.map(title).unwrap_or_else(|| "choose…".into())).width(150.0).height(320.0).show_ui(ui, |ui| {
@@ -642,7 +645,7 @@ impl VehiclesTab {
                         }
                     }
                 });
-            });
+            }));
             if let Some(p) = &m.problem {
                 ui.colored_label(theme::BAD, format!("Can't be used: {p}"));
             } else if m.replaces.is_none() {
@@ -682,7 +685,7 @@ impl VehiclesTab {
                     self.rescan();
                 }
             });
-            ui.weak("Each one takes the place of a normal vehicle, from the next time the game starts. Your brother sees it if he adds the same mod; otherwise he sees the normal vehicle.");
+            ui.weak("Each one takes the place of a normal vehicle, from the next time the game starts. Other players get it from the server when they next join.");
         });
     }
 

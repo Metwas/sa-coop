@@ -84,6 +84,8 @@ enum BgResult {
     Master(Result<Vec<(String, ServerInfo)>, String>),
     Manual(String, Option<(SocketAddr, ServerInfo)>),
     Launch(Result<String, String>),
+    /// what connecting is up to
+    Progress(String),
     /// answer from a server on this PC's host port (None = nothing there)
     Probe(Option<ServerInfo>),
 }
@@ -114,6 +116,8 @@ struct App {
     last_probe: Instant,
     last_refresh: Instant,
     auto_refresh: bool,
+    /// swapping mods, or starting the game
+    launching: bool,
 }
 
 impl App {
@@ -149,6 +153,7 @@ impl App {
             last_probe: Instant::now() - Duration::from_secs(60),
             last_refresh: Instant::now(),
             auto_refresh: true,
+            launching: false,
         };
         app.reload_game_data();
         app.refresh_servers();
@@ -324,7 +329,10 @@ impl App {
                     self.probing = false;
                     self.external_server = if self.hosting() { None } else { info };
                 }
+                BgResult::Progress(s) => self.status = s,
                 BgResult::Launch(res) => {
+                    self.launching = false;
+                    self.vehicles.opened();
                     self.status = match res {
                         Ok(s) => {
                             self.tab = Tab::Status;
@@ -338,6 +346,10 @@ impl App {
     }
 
     fn connect(&mut self, addr: String) {
+        if self.launching {
+            return;
+        }
+        self.launching = true;
         self.settings.last_server = addr.clone();
         self.settings.save();
         let cfg = launch::ClientConfig {
@@ -347,9 +359,20 @@ impl App {
         };
         let settings = self.settings.clone();
         let tx = self.tx.clone();
+        let running = matches!(self.status_panel.game_state(), status::GameState::Running(_));
         self.status = format!("Launching game -> {addr} ...");
         std::thread::spawn(move || {
-            let _ = tx.send(BgResult::Launch(launch::launch_game(&settings, &cfg)));
+            // a crash here mustn't stop the game starting
+            let mods = std::panic::catch_unwind(|| {
+                let say = |s: String| drop(tx.send(BgResult::Progress(s)));
+                if running { None } else { swap_mods(&settings, &cfg.server, &say) }
+            });
+            let mods = mods.unwrap_or_else(|_| Some("Mods weren't shared (something went wrong).".into()));
+            let result = launch::launch_game(&settings, &cfg).map(|s| match &mods {
+                Some(m) => format!("{m} {s}"),
+                None => s,
+            });
+            let _ = tx.send(BgResult::Launch(result));
         });
     }
 
@@ -625,7 +648,7 @@ impl App {
                     Err(e) => format!("Skin install failed: {e}"),
                 };
             }
-            ui.weak("Your brother needs the same files installed to see your skin. Uses the game's special character slots 6-10.");
+            ui.weak("Other players get your skins from the server. Uses the game's special character slots 6-10.");
         });
     }
 
@@ -652,6 +675,9 @@ impl App {
                 ui.end_row();
                 ui.label("Pedestrians per player");
                 ui.add(egui::DragValue::new(&mut h.peds_per_player).range(0..=server::MAX_PEDS_PER_PLAYER));
+                ui.end_row();
+                ui.label("Mods");
+                ui.checkbox(&mut h.share_mods, "Share players' custom vehicles and skins");
                 ui.end_row();
                 ui.label("List on master");
                 let mut reg = h.register_with.clone().unwrap_or_default();
@@ -755,6 +781,10 @@ impl App {
             }
         });
         ui.add_space(8.0);
+        if ui.checkbox(&mut self.settings.share_mods, "Share custom vehicles and skins with other players when joining a server").changed() {
+            self.settings.save();
+        }
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
             if ui.button("Reload game data").clicked() {
                 self.settings.save();
@@ -779,6 +809,29 @@ impl App {
                  in the game folder. The launcher picks gta_sa.exe over gta-sa.exe automatically.",
             );
         }
+    }
+}
+
+/// Get everyone's custom vehicles and skins before the game starts. Returns
+/// something to tell the player.
+fn swap_mods(s: &Settings, addr: &str, say: &dyn Fn(String)) -> Option<String> {
+    use gamedata::shared;
+    let game = GameInstall::new(&s.game_dir);
+    let vehicles = game.vehicles().ok()?;
+    let had = shared::load(&game.root);
+    let outcome = if s.share_mods {
+        say("Checking the server for custom vehicles and skins...".into());
+        shared::sync(&game.root, &vehicles, addr, &s.mods_id, &s.player_name, say)
+    } else {
+        shared::forget(&game.root).map(|_| Default::default()).map_err(|e| e.to_string())
+    };
+    let rebuilt = if shared::load(&game.root) == had { Ok(()) } else { shared::rebuild(&game.root, &vehicles) };
+    match (outcome, rebuilt) {
+        (_, Err(e)) => Some(format!("Couldn't install the server's mods: {e}.")),
+        (Err(e), _) => Some(format!("Mods weren't shared: {e}.")),
+        (Ok(o), _) if !o.new.is_empty() => Some(format!("New from the server: {}.", o.new.join(", "))),
+        (Ok(o), _) if o.sent > 0 => Some("Your mods are now on the server.".into()),
+        _ => None,
     }
 }
 

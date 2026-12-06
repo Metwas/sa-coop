@@ -30,6 +30,8 @@ pub struct VehicleMod {
     /// vehicles.ide name of the vehicle it takes the place of
     pub replaces: Option<String>,
     pub enabled: bool,
+    /// the player it came from, through the server
+    pub shared_by: Option<String>,
     /// why it can't be used
     pub problem: Option<String>,
 }
@@ -100,10 +102,27 @@ pub fn scan(root: &Path, vehicles: &[VehicleModel]) -> Vec<VehicleMod> {
             let guess = known(&s).map(|v| v.name.clone());
             let choice = choices.get(&name).cloned().unwrap_or(Choice { enabled: guess.is_some(), replaces: guess });
             let replaces = choice.replaces.filter(|r| known(r).is_some());
-            let mut m = VehicleMod { name, dff: dff.to_path_buf(), txd: txd.map(|t| t.to_path_buf()).unwrap_or_default(), paintjobs, replaces, enabled: choice.enabled, problem: None };
+            let mut m = VehicleMod { name, dff: dff.to_path_buf(), txd: txd.map(|t| t.to_path_buf()).unwrap_or_default(), paintjobs, replaces, enabled: choice.enabled, shared_by: None, problem: None };
             m.check(vehicles);
             out.push(m);
         }
+    }
+    // after the player's own, which come first
+    for s in crate::shared::load(root) {
+        let p = &s.package;
+        let Some(v) = vehicles.iter().find(|v| p.replaces.as_ref().is_some_and(|r| v.name.eq_ignore_ascii_case(r))) else { continue };
+        let mut name = format!("{} ({})", p.name, s.from);
+        while out.iter().any(|m: &VehicleMod| m.name == name) {
+            name.push('+');
+        }
+        let enabled = choices.get(&name).is_none_or(|c| c.enabled);
+        let mut m = VehicleMod { name, dff: p.dff(root), txd: p.txd(root), paintjobs: p.paintjobs(root), replaces: Some(v.name.clone()), enabled, shared_by: Some(s.from.clone()), problem: None };
+        // someone else's file: don't let it take the launcher down
+        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.check(vehicles)));
+        if checked.is_err() {
+            m.problem = Some("the model file can't be read".into());
+        }
+        out.push(m);
     }
     out
 }

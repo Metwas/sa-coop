@@ -77,7 +77,7 @@ Dedicated server:
 # --register-with HOST[:7790] list this server on a master
 ```
 
-Open UDP **7777** (and **7790** on a master) in your firewall for LAN or internet play.
+Open UDP and TCP **7777** (and UDP **7790** on a master) in your firewall for LAN or internet play.
 
 ## Layout
 
@@ -147,7 +147,15 @@ The launcher's Vehicles tab shows every vehicle in 3D. Choose its colours, paint
 
 - Mods live in `<game>/sa-coop/vehicles/` and are packed into `sa-coop/vehicles.img`, which the mod has the game read before its own archives. The game's files aren't changed: untick a mod, or start the game without SA Co-op, and the normal vehicle is back.
 - Models that would crash the game (no collision data, missing wheels, wrong kind of vehicle) are refused. If one still causes crashes, untick it.
-- Only the look changes: handling, tuning parts and colours are the replaced vehicle's. Other players see the mod if they've added it too.
+- Only the look changes: handling, tuning parts and colours are the replaced vehicle's. Other players get it from the server (below).
+
+## Sharing mods through the server
+
+When you join a server, the launcher sends it your custom vehicles and skins and fetches everyone else's before the game starts. They're kept in `<game>/sa-coop/shared/`. If someone shares a new one while you're playing, a chat message says so; restart the game to see it.
+
+- The server's port must be open for **TCP** as well as UDP (7777).
+- Two mods for the same vehicle: you see your own.
+- Don't want one? Untick it on the Vehicles tab. Sharing as a whole is a tick box in Settings, and in Host for the server.
 
 ## Custom skins
 
@@ -156,7 +164,7 @@ Download character models yourself (a `.dff` plus a `.txd` with the same name, e
 2. Restart the game.
 3. Pick the skin in the launcher's Character tab, or in game under **F7 → Player → Custom skins**.
 
-Your brother has to install the **same files** to see your skin. Otherwise he sees your base character. Skins load into the game's special-character slots 6–10, so a story mission that uses those slots can briefly swap a skin.
+Other players get your skins from the server. Skins load into the game's special-character slots 6–10, so a story mission that uses those slots can briefly swap a skin.
 
 ## In-game mod menu (F7)
 

@@ -15,6 +15,10 @@ pub struct Settings {
     pub master_address: String,
     pub last_server: String,
     pub host: ServerConfig,
+    /// swap custom vehicles and skins with other players through the server
+    pub share_mods: bool,
+    /// tells the server which mods are ours
+    pub mods_id: String,
 }
 
 impl Default for Settings {
@@ -33,8 +37,18 @@ impl Default for Settings {
             master_address: String::new(),
             last_server: String::new(),
             host: ServerConfig::default(),
+            share_mods: true,
+            mods_id: random_id(),
         }
     }
+}
+
+/// 32 hex digits.
+fn random_id() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    // (each RandomState is keyed at random)
+    let half = |n: u8| RandomState::new().hash_one((n, std::time::SystemTime::now()));
+    format!("{:016x}{:016x}", half(0), half(1))
 }
 
 pub fn config_dir() -> PathBuf {
@@ -57,10 +71,12 @@ pub fn steam_root() -> Option<PathBuf> {
 
 impl Settings {
     pub fn load() -> Settings {
-        std::fs::read_to_string(config_dir().join("launcher.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let file = std::fs::read_to_string(config_dir().join("launcher.json")).unwrap_or_default();
+        let s: Settings = serde_json::from_str(&file).unwrap_or_default();
+        if !file.contains("mods_id") {
+            s.save(); // keep the id just made
+        }
+        s
     }
 
     pub fn save(&self) {

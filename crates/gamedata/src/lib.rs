@@ -3,6 +3,7 @@
 //! data/Paths/NODES*.DAT (road graph for server-side traffic), and exe version detection.
 
 pub mod model;
+pub mod shared;
 pub mod skins;
 pub mod vehicle_mods;
 

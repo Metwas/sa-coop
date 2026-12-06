@@ -6,6 +6,7 @@
 //! - LAN discovery replies and an optional master-server registry
 
 pub mod missions;
+pub mod mods;
 pub mod peds;
 pub mod traffic;
 
@@ -66,6 +67,13 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     /// Optional "host:port" of a master server to list this server on.
     pub register_with: Option<String>,
+    /// Pass the players' custom vehicles and skins on to each other.
+    #[serde(default = "yes")]
+    pub share_mods: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn default_peds() -> usize {
@@ -86,6 +94,7 @@ impl Default for ServerConfig {
             peds_per_player: 14,
             data_dir: PathBuf::from("sa-coop-data"),
             register_with: None,
+            share_mods: true,
         }
     }
 }
@@ -141,9 +150,24 @@ pub fn start(cfg: ServerConfig) -> io::Result<ServerHandle> {
     let stop = Arc::new(AtomicBool::new(false));
     let status = Arc::new(Mutex::new(ServerStatus { running: true, ..Default::default() }));
     let mut server = Server::new(cfg, status.clone())?;
+    let mut sharing = None;
+    if server.cfg.share_mods {
+        let (tx, rx) = std::sync::mpsc::channel();
+        match mods::start(server.cfg.port, &server.cfg.data_dir, stop.clone(), tx) {
+            Ok(thread) => {
+                sharing = Some(thread);
+                server.mod_news = Some(rx);
+            }
+            Err(e) => server.log(format!("can't share mods: {e}")),
+        }
+    }
     let stop2 = stop.clone();
     let thread = std::thread::Builder::new().name("sa-coop-server".into()).spawn(move || {
         server.run(&stop2);
+        // it has the port until it's done
+        if let Some(t) = sharing {
+            let _ = t.join();
+        }
         server.status.lock().unwrap().running = false;
     })?;
     Ok(ServerHandle { stop, status, thread: Some(thread) })
@@ -186,6 +210,8 @@ impl Vehicle {
 
 struct Server {
     cfg: ServerConfig,
+    /// mods players have just shared
+    mod_news: Option<std::sync::mpsc::Receiver<String>>,
     sock: UdpSocket,
     master_sock: Option<UdpSocket>,
     register_addr: Option<SocketAddr>,
@@ -295,6 +321,7 @@ impl Server {
         let missions = (cfg.master && cfg.missions).then(|| missions::Director::load(&cfg.data_dir));
         let now = Instant::now();
         let s = Server {
+            mod_news: None,
             cfg,
             sock,
             master_sock,
@@ -878,6 +905,11 @@ impl Server {
     // ----------------------------------------------------------------- tick
 
     fn tick(&mut self, dt: f32) {
+        let news: Vec<String> = self.mod_news.iter().flat_map(|r| r.try_iter()).collect();
+        for text in news {
+            self.log(text.clone());
+            self.broadcast(ServerMsg::Chat { from: None, text }, true, None);
+        }
         // Timeouts.
         let dead: Vec<_> = self.players.iter().filter(|(_, p)| p.last_seen.elapsed() > TIMEOUT).map(|(id, _)| *id).collect();
         for id in dead {

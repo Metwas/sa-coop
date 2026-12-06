@@ -108,13 +108,18 @@ pub fn read_img_names(path: &Path) -> io::Result<Vec<String>> {
     Ok(out)
 }
 
-/// Pack every skin from the skins folder into skins.img, write skins.txt
+/// Pack every skin from the skins folder, and those other players shared, into skins.img, write skins.txt
 /// ("name<TAB>internal" per line) and make sure gta.dat loads the archive.
 /// Returns the installed skins. The game must be restarted to see changes.
 pub fn install(game_root: &Path) -> io::Result<Vec<Skin>> {
     let dir = game_root.join(SKINS_DIR);
     fs::create_dir_all(&dir)?;
-    let skins = scan(&dir);
+    let mut skins = scan(&dir);
+    for s in crate::shared::skins(game_root) {
+        if !skins.iter().any(|m| m.name.eq_ignore_ascii_case(&s.name)) {
+            skins.push(s);
+        }
+    }
     let mut files = vec![];
     let mut list = String::new();
     for s in &skins {
@@ -127,7 +132,10 @@ pub fn install(game_root: &Path) -> io::Result<Vec<Skin>> {
         let _ = fs::remove_file(game_root.join(SKINS_LIST));
         return Ok(skins);
     }
-    write_img(&game_root.join(SKINS_IMG), &files)?;
+    // a game that's running keeps the file it opened
+    let tmp = game_root.join(SKINS_IMG).with_extension("img.new");
+    write_img(&tmp, &files)?;
+    fs::rename(&tmp, game_root.join(SKINS_IMG))?;
     fs::write(game_root.join(SKINS_LIST), list)?;
     ensure_gta_dat(game_root)?;
     Ok(skins)
