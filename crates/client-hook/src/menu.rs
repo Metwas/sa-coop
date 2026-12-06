@@ -19,6 +19,7 @@ pub enum Action {
     Flip,
     Ped { model: u16, bodyguard: bool },
     Time(u8),
+    SaveGame,
     Weather(u8),
     Noop,
     // ---- vehicle tuning (applies to the vehicle you're in)
@@ -499,6 +500,7 @@ fn build(peds: &[(u16, String)], clothes: &[(u8, String, String, String)], skins
         vec![
             sub("Time", [(6u8, "Morning 06:00"), (12, "Noon 12:00"), (18, "Evening 18:00"), (21, "Night 21:00"), (0, "Midnight 00:00")].iter().map(|(h, n)| act(n, Action::Time(*h))).collect()),
             sub("Weather", weather),
+            act("Save game (F5)", Action::SaveGame),
         ],
     );
 

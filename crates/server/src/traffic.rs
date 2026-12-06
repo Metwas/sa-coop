@@ -266,6 +266,61 @@ pub fn crossing(p1: &[Vec3], p2: &[Vec3]) -> Option<(f32, f32)> {
     None
 }
 
+/// Where two routes conflict: they cross, or they come within 2.8 m of each
+/// other at a shallow angle (a merge into the same lane). Following a car in
+/// the same lane isn't a conflict (that's `is_ahead`'s job), nor is passing
+/// in the opposite lane. Returns the distance along each route to that point.
+pub fn conflict(p1: &[Vec3], p2: &[Vec3]) -> Option<(f32, f32)> {
+    let cross = crossing(p1, p2);
+    let s1 = sample(p1, 1.0);
+    let s2 = sample(p2, 1.0);
+    // One car already sits on the other's route ahead (same lane): following.
+    let on_route = |pt: Vec3, s: &[(Vec3, f32, Vec3)]| s.iter().any(|&(q, d, _)| d > 0.5 && (q - pt).length_2d() < 2.8 && (q.z - pt.z).abs() < 4.0);
+    if let (Some(&a0), Some(&b0)) = (p1.first(), p2.first()) {
+        if on_route(b0, &s1) || on_route(a0, &s2) {
+            return cross;
+        }
+    }
+    let mut merge = None;
+    'outer: for &(a, da, dir_a) in &s1 {
+        for &(b, db, dir_b) in &s2 {
+            if (a - b).length_2d() < 2.8 && (a.z - b.z).abs() < 4.0 {
+                let cos = dir_a.x * dir_b.x + dir_a.y * dir_b.y;
+                if cos < -0.3 {
+                    continue; // oncoming
+                }
+                merge = Some((da, db));
+                break 'outer;
+            }
+        }
+    }
+    match (cross, merge) {
+        (Some(c), Some(m)) => Some(if c.0 <= m.0 { c } else { m }),
+        (c, m) => c.or(m),
+    }
+}
+
+/// Points every `step` metres along a polyline: (point, distance, direction).
+fn sample(p: &[Vec3], step: f32) -> Vec<(Vec3, f32, Vec3)> {
+    let mut out = vec![];
+    let mut d = 0.0;
+    for w in p.windows(2) {
+        let seg = w[1] - w[0];
+        let len = seg.length_2d();
+        if len < 1e-3 {
+            continue;
+        }
+        let dir = Vec3::new(seg.x / len, seg.y / len, 0.0);
+        let mut t = 0.0;
+        while t < len {
+            out.push((w[0] + seg * (t / len), d + t, dir));
+            t += step;
+        }
+        d += len;
+    }
+    out
+}
+
 /// True if `other` is within `range` metres ahead of a car at `pos` facing `dir`.
 pub fn is_ahead(pos: Vec3, dir: Vec3, other: Vec3, range: f32) -> bool {
     let d = other - pos;
@@ -286,6 +341,21 @@ mod tests {
 
     /// Drive many agents over the real road graph: routes must stay connected
     /// and waypoints must start right ahead of the car.
+    #[test]
+    fn merges_conflict_but_following_and_oncoming_do_not() {
+        let v = |x: f32, y: f32| Vec3::new(x, y, 0.0);
+        let main = [v(0.0, 0.0), v(30.0, 0.0)];
+        // slip road joining the main lane at a shallow angle around x = 20
+        let slip = [v(5.0, -6.0), v(20.0, -0.5), v(30.0, 0.0)];
+        assert!(conflict(&main, &slip).is_some());
+        // a car 10 m ahead in the same lane: following, not a conflict
+        let ahead = [v(10.0, 0.0), v(40.0, 0.0)];
+        assert!(conflict(&main, &ahead).is_none());
+        // oncoming lane 5 m to the left
+        let oncoming = [v(30.0, 5.0), v(0.0, 5.0)];
+        assert!(conflict(&main, &oncoming).is_none());
+    }
+
     #[test]
     fn crossing_routes_are_found_and_parallel_ones_ignored() {
         let v = |x: f32, y: f32| Vec3::new(x, y, 0.0);

@@ -28,6 +28,37 @@ pub const CD_STREAM_SYNC_STUB: usize = 0x0040_6460;
 /// CFileMgr::OpenFile(name, mode) is a `jmp fopen` stub; ms_path holds the
 /// directory CFileMgr::SetDir last switched to (with trailing backslash).
 pub const FILEMGR_OPEN_STUB: usize = 0x0053_8900;
+/// CTheScripts::OnAMissionFlag (offset of the "on a mission" global) and ScriptSpace
+pub const ON_MISSION_FLAG: usize = 0x00A4_76AC;
+pub const SCRIPT_SPACE: usize = 0x00A4_9960;
+/// C_PcSave::SaveSlot(slot) (thiscall on the PcSaveHelper at 0xC17034) and
+/// the slot-list refresh the pause menu calls after it.
+const PC_SAVE_HELPER: usize = 0x00C1_7034;
+const FN_SAVE_SLOT: usize = 0x0061_9060;
+const FN_POPULATE_SLOTS: usize = 0x0061_9140;
+
+pub fn on_mission() -> bool {
+    unsafe {
+        let off = read::<u32>(ON_MISSION_FLAG) as usize;
+        off != 0 && off < 0x10_0000 && read::<u32>(SCRIPT_SPACE + off) == 1
+    }
+}
+
+/// Save to slot 0..=7, exactly as the pause menu's save does. Only call when
+/// not on a mission. Returns true on success.
+pub fn save_game(slot: u8) -> bool {
+    unsafe {
+        // movsbl 0x4(%esp),%eax - make sure this is the function we expect
+        if read::<[u8; 5]>(FN_SAVE_SLOT) != [0x0F, 0xBE, 0x44, 0x24, 0x04] {
+            return false;
+        }
+        let save: extern "thiscall" fn(usize, u32) -> u32 = std::mem::transmute(FN_SAVE_SLOT);
+        let refresh: extern "thiscall" fn(usize) = std::mem::transmute(FN_POPULATE_SLOTS);
+        let r = save(PC_SAVE_HELPER, slot.min(7) as u32);
+        refresh(PC_SAVE_HELPER);
+        r & 0xFF == 0
+    }
+}
 pub const CRT_FOPEN: usize = 0x0082_32D8;
 pub const FILEMGR_PATH: usize = 0x00B7_1A60;
 pub const FILEMGR_ROOT: usize = 0x00B7_1AE0;
@@ -467,6 +498,8 @@ pub mod op {
     pub const SET_CURRENT_CHAR_WEAPON: u16 = 0x01B9;
     pub const GET_CURRENT_CHAR_WEAPON: u16 = 0x0470;
     pub const TASK_PLAY_ANIM: u16 = 0x0605;
+    pub const GET_SCRIPT_TASK_STATUS: u16 = 0x062E;
+    pub const IS_PLAYER_PLAYING: u16 = 0x0256;
     pub const REQUEST_ANIMATION: u16 = 0x04ED;
     pub const HAS_ANIMATION_LOADED: u16 = 0x04EE;
     pub const TASK_DRIVE_BY: u16 = 0x0713;

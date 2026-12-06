@@ -49,6 +49,9 @@ const PED_DESPAWN_RADIUS: f32 = 150.0;
 const CJ_STAND_IN: u16 = 105;
 const VK_F: i32 = 0x46;
 const VK_RETURN: i32 = 0x0D;
+const VK_F5: i32 = 0x74;
+/// Save slot used by quicksave (F5) and autosave after missions (slot 8 in the menu).
+const QUICKSAVE_SLOT: u8 = 7;
 const MISSION_START_RADIUS: f32 = 3.0;
 
 struct RemotePlayer {
@@ -154,6 +157,9 @@ struct OwnedLocal {
 }
 
 pub struct Sync {
+    was_on_mission: bool,
+    autosave_at: Option<Instant>,
+    f5_down: bool,
     car_ammo: (u8, u32, u32),
     car_shot: Instant,
     car_combat_sent: (bool, Instant),
@@ -309,6 +315,9 @@ impl Sync {
             powers: crate::powers::Powers::new(),
             garage: load_garage(),
             car_ammo: (0, 0, 0),
+            was_on_mission: false,
+            autosave_at: None,
+            f5_down: false,
             car_shot: past,
             car_combat_sent: (false, past),
             garage_page: None,
@@ -426,6 +435,7 @@ impl Sync {
         }
         let my_pos = unsafe { game::position(me_ptr) };
         self.check_outfit(me_ptr);
+        self.update_saving(pchar, car.is_some());
         self.send_owned_peds();
         self.update_owned_peds(my_pos);
         self.apply_interpolation();
@@ -829,6 +839,10 @@ impl Sync {
                 self.menu_ped_info.insert(h, (self.next_owned_id, model));
                 self.next_owned_id = self.next_owned_id.wrapping_add(1).max(1);
                 self.menu.notify(if bodyguard { "Bodyguard joined" } else { "Ped spawned" });
+            }
+            A::SaveGame => {
+                let msg = self.try_save(game::player_char(), car.is_some());
+                self.menu.notify(msg);
             }
             A::Time(h) => {
                 Cmd::new(op::SET_TIME_OF_DAY).i(h as i32).i(0).run();
@@ -1729,6 +1743,52 @@ impl Sync {
         }
     }
 
+    /// F5 quicksave, and an autosave a few seconds after each mission ends.
+    fn update_saving(&mut self, pchar: Handle, in_car: bool) {
+        let on = game::on_mission();
+        if self.was_on_mission && !on {
+            // let the pass/fail screen, respawn or arrest finish first
+            self.autosave_at = Some(Instant::now() + Duration::from_secs(8));
+        }
+        self.was_on_mission = on;
+        if let Some(t) = self.autosave_at {
+            if Instant::now() >= t {
+                if on {
+                    self.autosave_at = None; // straight into the next mission
+                } else if in_car || !Cmd::new(op::IS_PLAYER_PLAYING).i(0).run().cond {
+                    self.autosave_at = Some(Instant::now() + Duration::from_secs(3)); // wait
+                } else {
+                    self.autosave_at = None;
+                    let ok = game::save_game(QUICKSAVE_SLOT);
+                    crate::log!("autosave after mission: {ok}");
+                    game::help_message(if ok { "Autosaved (save slot 8)" } else { "Autosave failed" });
+                }
+            }
+        }
+        let f5 = key_down(VK_F5);
+        if f5 && !self.f5_down && !self.menu.open {
+            let msg = self.try_save(pchar, in_car);
+            game::help_message(msg);
+        }
+        self.f5_down = f5;
+    }
+
+    fn try_save(&mut self, pchar: Handle, in_car: bool) -> &'static str {
+        if game::on_mission() {
+            return "Can't save during a mission";
+        }
+        if in_car {
+            return "Get out of the vehicle to save";
+        }
+        if !Cmd::new(op::IS_PLAYER_PLAYING).i(0).run().cond {
+            return "Can't save right now";
+        }
+        let _ = pchar;
+        let ok = game::save_game(QUICKSAVE_SLOT);
+        crate::log!("quicksave: {ok}");
+        if ok { "Game saved (save slot 8)" } else { "Save failed" }
+    }
+
     fn my_driven_vehicle(&self) -> Option<VehicleId> {
         match self.my_seat {
             Some((v, Seat::Driver)) => Some(v),
@@ -1771,6 +1831,15 @@ impl Sync {
                     };
                 }
                 self.entering = Some((vid, seat, since, true));
+            } else if !self.enter_warped && since.elapsed() > Duration::from_millis(600) && {
+                // Walked away (the normal way to cancel in SA): the enter task is gone.
+                let task = if matches!(seat, Seat::Driver) { op::TASK_ENTER_CAR_AS_DRIVER } else { op::TASK_ENTER_CAR_AS_PASSENGER };
+                Cmd::new(op::GET_SCRIPT_TASK_STATUS).i(pchar).i(task as i32).out(0).run().handle(0) == 7
+            } {
+                crate::log!("enter cancelled (walked away)");
+                self.net.send(ClientMsg::ExitVehicle { vehicle: vid }, true);
+                self.entering = None;
+                self.my_seat = None;
             } else if !self.enter_warped && since.elapsed() > Duration::from_millis(3500) {
                 // door animation stalled (blocked door, car nudged): just get in
                 let (h, vp) = vh.unwrap();

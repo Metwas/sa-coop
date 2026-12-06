@@ -1030,16 +1030,23 @@ impl Server {
                         if oid == id || opos.distance(pos) > 45.0 {
                             return false;
                         }
-                        let Some((d_me, d_them)) = traffic::crossing(mine, other) else { return false };
-                        // time to reach the crossing (a stopped car right at it still counts)
-                        let t_me = d_me / my_speed.max(2.0);
-                        let t_them = d_them / ospeed.max(2.0);
-                        // Strict, consistent order (both cars compute the same times), so
-                        // two cars never wait for each other: whoever's there first goes.
+                        // where the routes cross or merge into the same lane
+                        let Some((d_me, d_them)) = traffic::conflict(mine, other) else { return false };
+                        // Both right at it: the closer one goes (consistent on both sides,
+                        // so they never wait for each other).
                         if d_them < 4.0 && d_me < 4.0 {
                             return d_them < d_me || (d_them == d_me && oid < id);
                         }
-                        d_them < 4.0 || t_them + 0.3 < t_me || ((t_them - t_me).abs() <= 0.3 && oid < id)
+                        // A stopped or slow car sitting in the conflict spot blocks it.
+                        if d_them < 4.0 && *ospeed < 1.5 {
+                            return true;
+                        }
+                        // Otherwise only when we'd both be there at about the same
+                        // time; whoever gets there first goes.
+                        let t_me = d_me / my_speed.max(2.0);
+                        let t_them = d_them / ospeed.max(2.0);
+                        let close = (t_me - t_them).abs() < 2.0;
+                        close && (t_them < t_me || (t_them == t_me && oid < id))
                     });
                 }
             }
@@ -1074,6 +1081,15 @@ impl Server {
                     break;
                 }
                 let Some(agent) = traffic::spawn(roads, &mut self.rng, center, &player_pos, TRAFFIC_SPAWN_MIN, TRAFFIC_SPAWN_MAX, &self.drivers) else { break };
+                // Never spawn into (or right next to) another car: they'd end up stacked.
+                let spawn_at = traffic::pose(roads, &agent).0;
+                if self.vehicles.values().any(|v| {
+                    let p = v.traffic.as_ref().map(|a| traffic::pose(roads, a).0).unwrap_or(v.info.state.pos);
+                    p.distance(spawn_at) < 10.0
+                }) {
+                    budget -= 1;
+                    continue;
+                }
                 let id = self.next_vehicle;
                 self.next_vehicle = self.next_vehicle.wrapping_add(1).max(1);
                 let (pos, heading) = traffic::pose(roads, &agent);
