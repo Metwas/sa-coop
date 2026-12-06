@@ -538,6 +538,14 @@ impl Server {
                 p.entering_since = None;
                 self.relay_near(pid, state.pos, &ServerMsg::Vehicles(vec![state]));
             }
+            ClientMsg::CarCombat { weapon, firing, aim } => {
+                let Some(p) = self.players.get(&pid) else { return };
+                if p.vehicle.is_none() {
+                    return;
+                }
+                let at = p.pos;
+                self.relay_near(pid, at, &ServerMsg::PlayerCarCombat { id: pid, weapon: weapon.min(46), firing, aim });
+            }
             ClientMsg::VehicleSync(state) => {
                 let Some(v) = self.vehicles.get_mut(&state.id) else { return };
                 if v.owner != Some(pid) || v.has_players() || v.traffic.is_some() {
@@ -985,6 +993,24 @@ impl Server {
             .filter(|p| p.entering_since.is_some_and(|t| t.elapsed() < ENTER_GRACE))
             .filter_map(|p| p.vehicle.map(|(v, _)| v))
             .collect();
+        // Every car's next stretch of road: traffic along its route, player cars
+        // along their velocity. Used to give way at junctions.
+        let routes: Vec<(VehicleId, Vec3, f32, Vec<Vec3>)> = self
+            .vehicles
+            .iter()
+            .filter_map(|(id, v)| match v.traffic.as_ref() {
+                Some(a) => {
+                    let look = (8.0 + a.speed * 1.6).min(32.0);
+                    Some((*id, traffic::pose(roads, a).0, a.speed, traffic::lookahead(roads, a, look)))
+                }
+                None if v.has_players() => {
+                    let s = v.info.state;
+                    let sp = s.vel.length_2d();
+                    (sp > 1.0).then(|| (*id, s.pos, sp, vec![s.pos, s.pos + s.vel * 2.0]))
+                }
+                None => None,
+            })
+            .collect();
         let mut removed = Vec::new();
         for (id, v) in self.vehicles.iter_mut() {
             let occupied = v.has_players();
@@ -995,7 +1021,28 @@ impl Server {
                 continue;
             }
             let dir = traffic::direction(roads, agent);
-            let blocked = being_entered.contains(id) || obstacles.iter().any(|(oid, op)| oid != id && traffic::is_ahead(pos, dir, *op, 9.0 + agent.speed * 0.6));
+            let mut blocked = being_entered.contains(id) || obstacles.iter().any(|(oid, op)| oid != id && traffic::is_ahead(pos, dir, *op, 9.0 + agent.speed * 0.6));
+            // Give way: another car's route crosses ours and it gets to the
+            // crossing first (ties: lower id goes first).
+            if !blocked {
+                if let Some((_, _, my_speed, mine)) = routes.iter().find(|r| r.0 == *id) {
+                    blocked = routes.iter().any(|(oid, opos, ospeed, other)| {
+                        if oid == id || opos.distance(pos) > 45.0 {
+                            return false;
+                        }
+                        let Some((d_me, d_them)) = traffic::crossing(mine, other) else { return false };
+                        // time to reach the crossing (a stopped car right at it still counts)
+                        let t_me = d_me / my_speed.max(2.0);
+                        let t_them = d_them / ospeed.max(2.0);
+                        // Strict, consistent order (both cars compute the same times), so
+                        // two cars never wait for each other: whoever's there first goes.
+                        if d_them < 4.0 && d_me < 4.0 {
+                            return d_them < d_me || (d_them == d_me && oid < id);
+                        }
+                        d_them < 4.0 || t_them + 0.3 < t_me || ((t_them - t_me).abs() <= 0.3 && oid < id)
+                    });
+                }
+            }
             traffic::step(roads, agent, dt, blocked, &mut self.rng);
             let (npos, nheading) = traffic::pose(roads, agent);
             let (fx, fy) = dir_from_heading(nheading);

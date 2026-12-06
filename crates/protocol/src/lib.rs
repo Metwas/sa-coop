@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ops::{Add, Mul, RangeInclusive, Sub};
 use std::time::{Duration, Instant};
 
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 pub const DEFAULT_PORT: u16 = 7777;
 /// LAN discovery broadcasts a `Discover` to every port in this range.
 pub const DISCOVERY_PORTS: RangeInclusive<u16> = 7777..=7786;
@@ -340,6 +340,8 @@ pub enum ClientMsg {
     OnFoot(OnFootState),
     /// Sent by the driver of a vehicle (the driver is authoritative for it).
     Driving(VehicleState),
+    /// Shooting from a vehicle (driver or passenger drive-by).
+    CarCombat { weapon: u8, firing: bool, aim: Vec3 },
     /// State of an empty car whose physics we own (see `ServerMsg::VehicleOwner`).
     VehicleSync(VehicleState),
     /// Passenger heartbeat (lets the server know where we are).
@@ -383,6 +385,7 @@ pub enum ServerMsg {
     PlayerLeft { id: PlayerId },
     PlayerAppearance { id: PlayerId, appearance: Appearance },
     PlayerOnFoot { id: PlayerId, state: OnFootState },
+    PlayerCarCombat { id: PlayerId, weapon: u8, firing: bool, aim: Vec3 },
     /// Whose game simulates this empty car (the nearest player); everyone else
     /// follows that player's updates.
     VehicleOwner { id: VehicleId, owner: Option<PlayerId> },

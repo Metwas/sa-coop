@@ -467,6 +467,11 @@ pub mod op {
     pub const SET_CURRENT_CHAR_WEAPON: u16 = 0x01B9;
     pub const GET_CURRENT_CHAR_WEAPON: u16 = 0x0470;
     pub const TASK_PLAY_ANIM: u16 = 0x0605;
+    pub const REQUEST_ANIMATION: u16 = 0x04ED;
+    pub const HAS_ANIMATION_LOADED: u16 = 0x04EE;
+    pub const TASK_DRIVE_BY: u16 = 0x0713;
+    pub const SET_CHAR_ACCURACY: u16 = 0x02E2;
+    pub const SET_CHAR_SHOOT_RATE: u16 = 0x07DD;
     pub const TASK_AIM_GUN_AT_COORD: u16 = 0x0667;
     pub const TASK_SHOOT_AT_COORD: u16 = 0x0668;
     pub const GET_ACTIVE_CAMERA_COORDINATES: u16 = 0x068D;

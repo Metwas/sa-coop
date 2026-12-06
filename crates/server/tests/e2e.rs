@@ -409,3 +409,29 @@ fn empty_cars_get_one_owner_whose_updates_everyone_follows() {
     assert!(!a.log.iter().any(|m| matches!(m, ServerMsg::Vehicles(v) if v.iter().any(|s| s.t == 999))), "non-owner update relayed");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn drive_by_shooting_relays() {
+    let port = 47_798;
+    let dir = std::env::temp_dir().join(format!("sa-coop-test-db-{}", std::process::id()));
+    let cfg = ServerConfig { name: "DB".into(), port, master: false, data_dir: dir.clone(), game_dir: None, ..Default::default() };
+    let _server = start(cfg).expect("server start");
+    let mut a = TestClient::connect(port, "Alice");
+    let mut b = TestClient::connect(port, "Bob");
+    let a_id = a.id;
+    let at = Vec3::new(2495.0, -1687.0, 13.5);
+    a.on_foot(at);
+    b.on_foot(at + Vec3::new(10.0, 0.0, 0.0));
+    std::thread::sleep(Duration::from_millis(150));
+    // on foot: refused
+    a.send(ClientMsg::CarCombat { weapon: 29, firing: true, aim: at }, false);
+    let car = LocalVehicle { model: 560, colors: [1, 1], pos: at + Vec3::new(3.0, 0.0, 0.0), heading: 0.0 };
+    a.send(ClientMsg::EnterRequest { vehicle: VehicleRef::Local(car), hijack: false, max_passengers: 3 }, true);
+    a.wait(|m| matches!(m, ServerMsg::EnterGranted { .. }), "granted");
+    for _ in 0..3 {
+        a.send(ClientMsg::CarCombat { weapon: 29, firing: true, aim: at + Vec3::new(10.0, 0.0, 1.0) }, false);
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    b.wait(|m| matches!(m, ServerMsg::PlayerCarCombat { id, weapon: 29, firing: true, .. } if *id == a_id), "bob sees alice's drive-by");
+    let _ = std::fs::remove_dir_all(dir);
+}

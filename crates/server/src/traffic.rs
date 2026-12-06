@@ -216,6 +216,56 @@ fn corner_factor(g: &RoadGraph, a: &Agent) -> f32 {
     (0.45 + 0.55 * worst.max(0.0)).clamp(0.35, 1.0)
 }
 
+/// The next `len` metres of this car's route (its lane), starting where it is.
+pub fn lookahead(g: &RoadGraph, a: &Agent, len: f32) -> Vec<Vec3> {
+    let mut out = vec![pose(g, a).0];
+    let mut left = len;
+    for p in waypoints(g, a) {
+        let last = *out.last().unwrap();
+        let d = (p - last).length_2d();
+        if d >= left {
+            out.push(last + (p - last) * (left / d.max(0.001)));
+            break;
+        }
+        left -= d;
+        out.push(p);
+    }
+    out
+}
+
+/// Where two routes cross (2D): distance along each to the crossing point, and
+/// the cosine between their directions there. Same-lane following is left to
+/// `is_ahead`, so nearly parallel routes don't count.
+pub fn crossing(p1: &[Vec3], p2: &[Vec3]) -> Option<(f32, f32)> {
+    let mut d1 = 0.0;
+    for a in p1.windows(2) {
+        let (a0, a1) = (a[0], a[1]);
+        let la = (a1 - a0).length_2d();
+        let mut d2 = 0.0;
+        for b in p2.windows(2) {
+            let (b0, b1) = (b[0], b[1]);
+            let lb = (b1 - b0).length_2d();
+            if (a0.z - b0.z).abs() < 5.0 && la > 0.01 && lb > 0.01 {
+                let r = Vec3::new(a1.x - a0.x, a1.y - a0.y, 0.0);
+                let s = Vec3::new(b1.x - b0.x, b1.y - b0.y, 0.0);
+                let den = r.x * s.y - r.y * s.x;
+                let cos = (r.x * s.x + r.y * s.y) / (la * lb);
+                if den.abs() > 1e-4 && cos.abs() < 0.8 {
+                    let q = Vec3::new(b0.x - a0.x, b0.y - a0.y, 0.0);
+                    let t = (q.x * s.y - q.y * s.x) / den;
+                    let u = (q.x * r.y - q.y * r.x) / den;
+                    if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+                        return Some((d1 + t * la, d2 + u * lb));
+                    }
+                }
+            }
+            d2 += lb;
+        }
+        d1 += la;
+    }
+    None
+}
+
 /// True if `other` is within `range` metres ahead of a car at `pos` facing `dir`.
 pub fn is_ahead(pos: Vec3, dir: Vec3, other: Vec3, range: f32) -> bool {
     let d = other - pos;
@@ -236,6 +286,22 @@ mod tests {
 
     /// Drive many agents over the real road graph: routes must stay connected
     /// and waypoints must start right ahead of the car.
+    #[test]
+    fn crossing_routes_are_found_and_parallel_ones_ignored() {
+        let v = |x: f32, y: f32| Vec3::new(x, y, 0.0);
+        // east-bound and north-bound through (10, 0)
+        let east = [v(0.0, 0.0), v(20.0, 0.0)];
+        let north = [v(10.0, -6.0), v(10.0, 6.0)];
+        let (d1, d2) = crossing(&east, &north).unwrap();
+        assert!((d1 - 10.0).abs() < 1e-3 && (d2 - 6.0).abs() < 1e-3);
+        // same direction, next lane: not a crossing
+        let lane = [v(0.0, 3.0), v(20.0, 3.0)];
+        assert!(crossing(&east, &lane).is_none());
+        // routes that would cross only beyond their look-ahead: none
+        let short = [v(10.0, -9.0), v(10.0, -4.0)];
+        assert!(crossing(&east, &short).is_none());
+    }
+
     #[test]
     fn routes_follow_real_links() {
         let Some(root) = GameInstall::guess() else { return };

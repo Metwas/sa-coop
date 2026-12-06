@@ -268,7 +268,7 @@ fn camera() -> (Vec3, Vec3) {
 }
 
 /// First obstacle (buildings, cars, peds, objects) along a ray, or the ray's end.
-fn trace(from: Vec3, dir: Vec3, range: f32) -> Vec3 {
+pub fn trace(from: Vec3, dir: Vec3, range: f32) -> Vec3 {
     let step = 4.0;
     let mut a = from;
     let mut t = 0.0;

@@ -79,6 +79,9 @@ struct RemotePlayer {
     generic_cj: bool,
     /// timestamped states, shown a little in the past (snapshot interpolation)
     timeline: Timeline<OnFootState>,
+    /// drive-by from their seat: (weapon, firing, aim, when)
+    car_combat: Option<(u8, bool, Vec3, Instant)>,
+    driveby_time: Instant,
 }
 
 struct NetVehicle {
@@ -151,6 +154,9 @@ struct OwnedLocal {
 }
 
 pub struct Sync {
+    car_ammo: (u8, u32, u32),
+    car_shot: Instant,
+    car_combat_sent: (bool, Instant),
     garage: Vec<SavedVehicle>,
     garage_page: Option<(bool, usize)>,
     menu_ped_info: HashMap<Handle, (u16, u16)>,
@@ -302,6 +308,9 @@ impl Sync {
             menu: crate::menu::Menu::new(&peds, &clothes, &skin_names),
             powers: crate::powers::Powers::new(),
             garage: load_garage(),
+            car_ammo: (0, 0, 0),
+            car_shot: past,
+            car_combat_sent: (false, past),
             garage_page: None,
             menu_ped_info: HashMap::new(),
             next_owned_id: 1,
@@ -883,6 +892,8 @@ impl Sync {
                         was_firing: false,
                         generic_cj: false,
                         timeline: Timeline::new(),
+                        car_combat: None,
+                        driveby_time: now - Duration::from_secs(10),
                         name,
                         appearance,
                         ped: None,
@@ -973,6 +984,11 @@ impl Sync {
                             }
                         }
                     }
+                }
+            }
+            ServerMsg::PlayerCarCombat { id, weapon, firing, aim } => {
+                if let Some(rp) = self.players.get_mut(&id) {
+                    rp.car_combat = Some((weapon, firing, aim, Instant::now()));
                 }
             }
             ServerMsg::OwnedPeds { owner, peds } => {
@@ -1668,6 +1684,51 @@ impl Sync {
         }
     }
 
+    /// What the crosshair is really on: a player within ~1.2 m of the camera
+    /// ray (their chest), else the first thing the ray hits, else 60 m out.
+    /// (A point a fixed 40 m along the camera ray misses up close: the gun
+    /// isn't where the camera is.)
+    fn precise_aim(&self, me: usize) -> Vec3 {
+        let c = Cmd::new(op::GET_ACTIVE_CAMERA_COORDINATES).out(0).out(1).out(2).run();
+        let p = Cmd::new(op::GET_ACTIVE_CAMERA_POINT_AT).out(0).out(1).out(2).run();
+        let cam = Vec3::new(c.float(0), c.float(1), c.float(2));
+        let dir = (Vec3::new(p.float(0), p.float(1), p.float(2)) - cam).normalized();
+        let mut best: Option<(f32, Vec3)> = None;
+        for rp in self.players.values() {
+            let Some((_, pp)) = ped_valid(rp.ped) else { continue };
+            let chest = unsafe { game::position(pp) } + Vec3::new(0.0, 0.0, 0.3);
+            let v = chest - cam;
+            let t = v.x * dir.x + v.y * dir.y + v.z * dir.z;
+            if t > 1.0 && t < 150.0 && (v - dir * t).length() < 1.2 && best.is_none_or(|(bt, _)| t < bt) {
+                best = Some((t, chest));
+            }
+        }
+        if let Some((_, p)) = best {
+            return p;
+        }
+        // start just past our own body so the trace doesn't hit us
+        let mine = unsafe { game::position(me) } - cam;
+        let t0 = (mine.x * dir.x + mine.y * dir.y + mine.z * dir.z).max(0.0) + 1.0;
+        crate::powers::trace(cam + dir * t0, dir, 60.0)
+    }
+
+    /// Shooting from a car: real shots (ammo going down) sent to the others.
+    fn send_car_combat(&mut self, me: usize, pchar: Handle) {
+        let weapon = Cmd::new(op::GET_CURRENT_CHAR_WEAPON).i(pchar).out(0).run().handle(0).clamp(0, 46) as u8;
+        let (_, clip, total) = unsafe { game::active_weapon(me) };
+        if self.car_ammo.0 == weapon && (clip < self.car_ammo.1 || total < self.car_ammo.2) {
+            self.car_shot = Instant::now();
+        }
+        self.car_ammo = (weapon, clip, total);
+        let firing = weapon != 0 && self.car_shot.elapsed() < Duration::from_millis(300);
+        let (was, at) = self.car_combat_sent;
+        if firing != was || (firing && at.elapsed() > Duration::from_millis(150)) {
+            let aim = if firing { self.precise_aim(me) } else { Vec3::ZERO };
+            self.net.send(ClientMsg::CarCombat { weapon, firing, aim }, false);
+            self.car_combat_sent = (firing, Instant::now());
+        }
+    }
+
     fn my_driven_vehicle(&self) -> Option<VehicleId> {
         match self.my_seat {
             Some((v, Seat::Driver)) => Some(v),
@@ -1765,6 +1826,9 @@ impl Sync {
             return;
         }
         self.last_send = Instant::now();
+        if car.is_some() {
+            self.send_car_combat(me, pchar);
+        }
         unsafe {
             match (car.and_then(|h| game::vehicle_ptr(h).map(|p| (h, p))), self.my_seat) {
                 (Some((_, vp)), Some((vid, Seat::Driver))) if self.entering.is_none() => {
@@ -1827,7 +1891,7 @@ impl Sync {
                     } else {
                         self.last_shot.elapsed() < Duration::from_millis(250)
                     };
-                    let aim = if aiming || firing { camera_aim_point() } else { Vec3::ZERO };
+                    let aim = if aiming || firing { self.precise_aim(me) } else { Vec3::ZERO };
                     self.net.send(
                         ClientMsg::OnFoot(OnFootState {
                             pos: game::position(me),
@@ -2010,6 +2074,7 @@ impl Sync {
                 rp.leave_task = None;
                 let inside = Cmd::new(op::IS_CHAR_IN_CAR).i(ped).i(vh).run().cond;
                 if inside {
+                    remote_drive_by(rp, ped, seat);
                     continue;
                 }
                 let near = unsafe { game::position(pp).distance(game::position(vp)) } < 10.0;
@@ -2421,6 +2486,9 @@ fn spawn_remote_ped(rp: &mut RemotePlayer, at: Vec3, can_build_cj: bool, local_i
     }
     // Damage is owned by each player's own client; the stand-in is immune locally.
     Cmd::new(op::SET_CHAR_PROOFS).i(h).b(true).b(true).b(true).b(true).b(true).run();
+    // It fires where the real player aimed: no NPC spread, no NPC fire delay.
+    Cmd::new(op::SET_CHAR_ACCURACY).i(h).i(100).run();
+    Cmd::new(op::SET_CHAR_SHOOT_RATE).i(h).i(100).run();
     Cmd::new(op::SET_CHAR_HEADING).i(h).f(deg(rp.state.heading)).run();
     let b = Cmd::new(op::ADD_BLIP_FOR_CHAR).i(h).out(0).run().handle(0);
     Cmd::new(op::CHANGE_BLIP_COLOUR).i(b).i(PLAYER_BLIP_COLOUR).run();
@@ -2438,16 +2506,6 @@ fn warp_into(ped: Handle, car: Handle, seat: Seat) {
         Seat::Driver => Cmd::new(op::WARP_CHAR_INTO_CAR).i(ped).i(car).run(),
         Seat::Passenger(i) => Cmd::new(op::WARP_CHAR_INTO_CAR_AS_PASSENGER).i(ped).i(car).i(i as i32).run(),
     };
-}
-
-/// Where the local player's crosshair points: 40 m along the camera ray.
-fn camera_aim_point() -> Vec3 {
-    let c = Cmd::new(op::GET_ACTIVE_CAMERA_COORDINATES).out(0).out(1).out(2).run();
-    let p = Cmd::new(op::GET_ACTIVE_CAMERA_POINT_AT).out(0).out(1).out(2).run();
-    let cam = Vec3::new(c.float(0), c.float(1), c.float(2));
-    let d = Vec3::new(p.float(0), p.float(1), p.float(2)) - cam;
-    let len = d.length().max(0.001);
-    cam + d * (40.0 / len)
 }
 
 /// Mirror the remote player's weapon, aiming, shooting and melee on the
@@ -2478,8 +2536,8 @@ fn remote_combat(rp: &mut RemotePlayer, ped: Handle, pp: usize, my_pos: Vec3) ->
             }
             Cmd::new(op::SET_CHAR_HEADING).i(ped).f(deg(s.heading)).run();
             rp.combo = (rp.combo + 1) % 3;
-            let anim = ["FightA_1", "FightA_2", "FightA_3"][rp.combo as usize];
-            Cmd::new(op::TASK_PLAY_ANIM).i(ped).s(anim).s("PED").f(8.0).b(false).b(false).b(false).b(false).i(-1).run();
+            let (block, anim) = melee_anim(s.weapon, rp.combo);
+            Cmd::new(op::TASK_PLAY_ANIM).i(ped).s(anim).s(block).f(8.0).b(false).b(false).b(false).b(false).i(-1).run();
             rp.combat_time = Instant::now();
             rp.task_mode = -1;
             // In reach and in front of them => you get hit.
@@ -2511,7 +2569,7 @@ fn remote_combat(rp: &mut RemotePlayer, ped: Handle, pp: usize, my_pos: Vec3) ->
         }
         let op_code = if s.firing { op::TASK_SHOOT_AT_COORD } else { op::TASK_AIM_GUN_AT_COORD };
         let mode = if s.firing { -3 } else { -2 };
-        if rp.task_mode != mode || rp.combat_time.elapsed() > Duration::from_millis(350) || s.aim.distance(rp.task_target) > 2.0 {
+        if rp.task_mode != mode || rp.combat_time.elapsed() > Duration::from_millis(250) || s.aim.distance(rp.task_target) > 1.0 {
             Cmd::new(op_code).i(ped).f(s.aim.x).f(s.aim.y).f(s.aim.z).i(1000).run();
             rp.combat_time = Instant::now();
             rp.task_mode = mode;
@@ -2524,6 +2582,58 @@ fn remote_combat(rp: &mut RemotePlayer, ped: Handle, pp: usize, my_pos: Vec3) ->
         rp.task_mode = 0;
     }
     false
+}
+
+/// A seated stand-in mirrors the real player's drive-by: weapon out and
+/// firing at their aim point while they shoot, put away when they stop.
+fn remote_drive_by(rp: &mut RemotePlayer, ped: Handle, seat: Seat) {
+    let active = rp.car_combat.filter(|(_, f, _, t)| *f && t.elapsed() < Duration::from_millis(500));
+    match active {
+        Some((weapon, _, aim, _)) if weapon != 0 && !game::is_melee(weapon) => {
+            if rp.weapon != weapon {
+                if let Some(m) = game::weapon_model(weapon) {
+                    if !game::request_model(m) {
+                        return;
+                    }
+                }
+                Cmd::new(op::GIVE_WEAPON_TO_CHAR).i(ped).i(weapon as i32).i(9999).run();
+                Cmd::new(op::SET_CURRENT_CHAR_WEAPON).i(ped).i(weapon as i32).run();
+                rp.weapon = weapon;
+            }
+            if rp.driveby_time.elapsed() > Duration::from_millis(400) {
+                let right_side = !matches!(seat, Seat::Driver);
+                Cmd::new(op::TASK_DRIVE_BY).i(ped).i(-1).i(-1).f(aim.x).f(aim.y).f(aim.z).f(0.0).i(4).b(right_side).i(100).run();
+                rp.driveby_time = Instant::now();
+            }
+        }
+        _ => {
+            if rp.driveby_time.elapsed() < Duration::from_secs(5) && rp.weapon != 0 {
+                // stopped shooting: put the gun away (ends the drive-by)
+                Cmd::new(op::REMOVE_ALL_CHAR_WEAPONS).i(ped).run();
+                rp.weapon = 0;
+                rp.driveby_time = Instant::now() - Duration::from_secs(10);
+            }
+        }
+    }
+}
+
+/// The weapon's own swing animation (names checked against the game's .ifp
+/// files); falls back to the fist swing while a block is still loading.
+fn melee_anim(weapon: u8, combo: u8) -> (&'static str, &'static str) {
+    let c = combo as usize % 3;
+    let (block, names): (&str, [&str; 3]) = match weapon {
+        2 | 3 | 5 | 6 | 7 | 15 => ("BASEBALL", ["Bat_1", "Bat_2", "Bat_3"]),
+        4 => ("KNIFE", ["knife_1", "knife_2", "knife_3"]),
+        8 => ("SWORD", ["sword_1", "sword_2", "sword_3"]),
+        9 => ("CHAINSAW", ["CSAW_1", "CSAW_2", "CSAW_3"]),
+        10..=13 => ("DILDO", ["DILDO_1", "DILDO_2", "DILDO_3"]),
+        _ => ("PED", ["FightA_1", "FightA_2", "FightA_3"]),
+    };
+    if block != "PED" && !Cmd::new(op::HAS_ANIMATION_LOADED).s(block).run().cond {
+        Cmd::new(op::REQUEST_ANIMATION).s(block).run();
+        return ("PED", ["FightA_1", "FightA_2", "FightA_3"][c]);
+    }
+    (block, names[c])
 }
 
 const PLAYER_BLIP_COLOUR: i32 = 6; // cyan
@@ -2588,12 +2698,25 @@ fn steer_remote_ped(rp: &mut RemotePlayer, ped: Handle, pp: usize) {
         rp.crouched = rp.state.crouched;
     }
 
+    // Standing still (by speed, not just the label): settle on the exact spot.
+    let moving = rp.state.vel.length_2d() > 0.4 && rp.state.move_state != MoveState::Still;
     let mode = match rp.state.move_state {
-        MoveState::Still if dist < 0.7 => 0,
+        _ if !moving && dist < 0.6 => 0,
+        _ if !moving => game::MOVE_WALK,
         MoveState::Still | MoveState::Walk => game::MOVE_WALK,
         MoveState::Run => game::MOVE_RUN,
         MoveState::Sprint => game::MOVE_SPRINT,
     };
+    if !moving && (0.6..1.5).contains(&dist) {
+        // one small snap onto the spot reads better than walking back and forth
+        if rp.task_time.elapsed() > Duration::from_millis(500) {
+            Cmd::new(op::SET_CHAR_COORDINATES).i(ped).f(target.x).f(target.y).f(target.z - 1.0).run();
+            Cmd::new(op::SET_CHAR_HEADING).i(ped).f(deg(rp.state.heading)).run();
+            rp.task_time = Instant::now();
+            rp.task_mode = 0;
+        }
+        return;
+    }
     if mode == 0 {
         if rp.task_mode != 0 {
             Cmd::new(op::CLEAR_CHAR_TASKS).i(ped).run();
@@ -2607,8 +2730,15 @@ fn steer_remote_ped(rp: &mut RemotePlayer, ped: Handle, pp: usize) {
     }
     // Aim past the target along the travel direction so the ped never
     // decelerates between network updates.
-    let dir = if rp.state.vel.length_2d() > 0.3 { rp.state.vel * (1.0 / rp.state.vel.length_2d()) } else { err * (1.0 / dist.max(0.01)) };
-    let goal = target + Vec3::new(dir.x, dir.y, 0.0) * 2.0;
+    // Moving: aim past the target along the travel direction so the ped never
+    // decelerates between updates. Not moving: walk to the exact spot (aiming
+    // past it made a standing player's copy pace back and forth).
+    let goal = if moving {
+        let dir = rp.state.vel * (1.0 / rp.state.vel.length_2d());
+        target + Vec3::new(dir.x, dir.y, 0.0) * 2.0
+    } else {
+        target
+    };
     if mode != rp.task_mode || goal.distance(rp.task_target) > 1.0 || rp.task_time.elapsed() > Duration::from_millis(500) {
         Cmd::new(op::TASK_GO_STRAIGHT_TO_COORD).i(ped).f(goal.x).f(goal.y).f(goal.z).i(mode).i(20000).run();
         rp.task_target = goal;
