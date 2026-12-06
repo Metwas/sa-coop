@@ -10,6 +10,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 
+pub mod vehicle;
+
 // ------------------------------------------------------------ byte reading
 
 struct Rd<'a> {
@@ -98,6 +100,7 @@ const ATOMIC: u32 = 0x14;
 const TEXTURE_NATIVE: u32 = 0x15;
 const TEXTURE_DICT: u32 = 0x16;
 const GEOMETRY_LIST: u32 = 0x1A;
+const FRAME_NAME: u32 = 0x0253_F2FE;
 const SKIN_PLG: u32 = 0x116;
 const HANIM_PLG: u32 = 0x11E;
 
@@ -185,6 +188,7 @@ struct Frame {
     local: Mat,
     parent: Option<usize>,
     bone: Option<i32>,
+    name: String,
 }
 
 struct Material {
@@ -247,10 +251,11 @@ impl Clump {
             let (right, up, at, pos, parent, _) = (r.v3()?, r.v3()?, r.v3()?, r.v3()?, r.i32()?, r.u32()?);
             // parents come first in the file, which also rules out loops
             let parent = usize::try_from(parent).ok().filter(|p| *p < i);
-            self.frames.push(Frame { local: Mat([right, up, at, pos]), parent, bone: None });
+            self.frames.push(Frame { local: Mat([right, up, at, pos]), parent, bone: None, name: String::new() });
         }
         let mut bones = vec![];
         for (frame, ext) in self.frames.iter_mut().zip(list.iter().filter(|c| c.ty == EXTENSION)) {
+            frame.name = child(ext.data, FRAME_NAME).map(cstr).unwrap_or_default();
             let Some(h) = child(ext.data, HANIM_PLG) else { continue };
             let mut r = Rd::new(h);
             let (_, id, count) = (r.u32()?, r.i32()?, r.u32()?);
@@ -721,7 +726,7 @@ impl Wardrobe {
 
 // --------------------------------------------------------------- rendering
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
     /// radians; 0 = facing the viewer
     pub yaw: f32,
@@ -740,6 +745,8 @@ struct V {
     iz: f32,
     uv: [f32; 2],
     light: f32,
+    /// highlight
+    shine: f32,
 }
 
 /// Where each pixel is tested for edges; colour is worked out once per pixel.
@@ -756,25 +763,70 @@ struct Tri<'a> {
     v: [V; 3],
     tex: Option<&'a Texture>,
     tint: [u8; 4],
+    /// how strongly highlights show
+    gloss: f32,
+    /// see-through: mixed over what's behind instead of cut out
+    blend: bool,
 }
 
-impl Character {
-    /// Draw at `time` seconds into the idle animation. Returns w*h RGBA pixels
-    /// (premultiplied alpha) on a transparent background.
-    pub fn render(&self, w: usize, h: usize, view: View, time: f32) -> Vec<u8> {
+/// Something that can be drawn.
+pub trait Picture {
+    /// Returns w*h RGBA pixels (premultiplied alpha) on a transparent background.
+    /// `time` is seconds into any animation.
+    fn render(&self, w: usize, h: usize, view: View, time: f32) -> Vec<u8>;
+}
+
+struct Camera {
+    size: (f32, f32),
+    yaw: (f32, f32),
+    pitch: (f32, f32),
+    centre: [f32; 3],
+    dist: f32,
+    scale: f32,
+}
+
+impl Camera {
+    fn new(w: usize, h: usize, view: View, centre: [f32; 3], dist: f32, scale: f32) -> Camera {
+        Camera { size: (w as f32, h as f32), yaw: view.yaw.sin_cos(), pitch: view.pitch.sin_cos(), centre, dist, scale }
+    }
+
+    fn spin(&self, v: [f32; 3]) -> [f32; 3] {
+        let ((sy, cy), (sp, cp)) = (self.yaw, self.pitch);
+        let (x, y) = (cy * v[0] - sy * v[1], sy * v[0] + cy * v[1]);
+        [x, y * cp + v[2] * sp, v[2] * cp - y * sp]
+    }
+
+    fn vertex(&self, p: [f32; 3], n: [f32; 3], uv: [f32; 2]) -> V {
+        let p = self.spin(std::array::from_fn(|i| p[i] - self.centre[i]));
+        let n = self.spin(n);
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        let (mut l, mut shine) = (0.5, 0.0);
+        if len > 1e-4 {
+            // key light from above the viewer's left shoulder, plus soft fill
+            l = (n[0] * 0.45 + n[1] * 0.65 + n[2] * 0.61) / len;
+            shine = ((n[0] * 0.25 + n[1] * 0.91 + n[2] * 0.34) / len).clamp(0.0, 1.0).powi(16);
+        }
+        let iz = 1.0 / (self.dist - p[1]).max(self.dist * 0.03);
+        V {
+            x: self.size.0 * 0.5 - p[0] * self.scale * iz,
+            y: self.size.1 * 0.5 - p[2] * self.scale * iz,
+            iz,
+            uv,
+            light: 0.55 + 0.6 * (l * 0.5 + 0.5),
+            shine,
+        }
+    }
+}
+
+impl Picture for Character {
+    fn render(&self, w: usize, h: usize, view: View, time: f32) -> Vec<u8> {
         let (sw, sh) = (w as f32, h as f32);
         let mut tris: Vec<Tri> = vec![];
-        let (sy, cy) = view.yaw.sin_cos();
-        let (sp, cp) = view.pitch.sin_cos();
         const DIST: f32 = 6.0;
         // characters stand about 1.9 m tall around their hips at z = 0
         let zoom = view.zoom.max(0.1);
         let centre = -0.07 + 0.95 * (1.0 - 1.0 / zoom.max(1.0));
-        let scale = (sh / 2.15).min(sw / 1.35) * zoom * DIST;
-        let spin = |v: [f32; 3]| {
-            let (x, y) = (cy * v[0] - sy * v[1], sy * v[0] + cy * v[1]);
-            [x, y * cp + v[2] * sp, v[2] * cp - y * sp]
-        };
+        let cam = Camera::new(w, h, view, [0.0, 0.0, centre], DIST, (sh / 2.15).min(sw / 1.35) * zoom * DIST);
 
         for part in &self.parts {
             let globals = part.clump.pose(self.anim.as_deref(), time);
@@ -802,58 +854,52 @@ impl Character {
                             }
                             None => (globals[mesh.frame].point(mesh.pos[i]), globals[mesh.frame].dir(mesh.normal[i])),
                         };
-                        let (p, n) = (spin([p[0], p[1], p[2] - centre]), spin(n));
-                        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-                        // key light from above the viewer's left shoulder, plus soft fill
-                        let l = if len > 1e-4 { (n[0] * 0.45 + n[1] * 0.65 + n[2] * 0.61) / len } else { 0.5 };
-                        let iz = 1.0 / (DIST - p[1]).max(0.2);
-                        V {
-                            x: sw * 0.5 - p[0] * scale * iz,
-                            y: sh * 0.5 - p[2] * scale * iz,
-                            iz,
-                            uv: mesh.uv[i],
-                            light: 0.55 + 0.6 * (l * 0.5 + 0.5),
-                        }
+                        cam.vertex(p, n, mesh.uv[i])
                     })
                     .collect();
                 for (tri, m) in &mesh.tris {
                     let mat = mesh.materials.get(*m as usize);
                     let tex = part.all.as_ref().or_else(|| part.textures.get(mat?.texture.as_ref()?));
                     let tint = if part.all.is_some() { [255; 4] } else { mat.map_or([255; 4], |m| m.colour) };
-                    tris.push(Tri { v: tri.map(|i| verts[i as usize]), tex: tex.map(|t| &**t), tint });
+                    tris.push(Tri { v: tri.map(|i| verts[i as usize]), tex: tex.map(|t| &**t), tint, gloss: 0.0, blend: false });
                 }
             }
         }
 
-        // nearest first: whatever is behind is skipped without being coloured
-        let near = |t: &Tri| t.v.iter().map(|v| v.iz).sum::<f32>();
-        tris.sort_unstable_by(|a, b| near(b).total_cmp(&near(a)));
-
-        // horizontal bands, one per core
-        let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4);
-        let rows = h.div_ceil(threads).max(1);
-        let mut out = vec![0u8; w * h * 4];
-        std::thread::scope(|scope| {
-            for (i, band) in out.chunks_mut((rows * w * 4).max(1)).enumerate() {
-                let tris = &tris;
-                scope.spawn(move || {
-                    let mut px = vec![Pixel::default(); band.len() / 4];
-                    for t in tris {
-                        fill(&mut px, w, i * rows, t);
-                    }
-                    for (p, out) in px.iter().zip(band.chunks_exact_mut(4)) {
-                        for k in (0..4).filter(|k| p.depth[*k] > 0.0) {
-                            for c in 0..3 {
-                                out[c] += p.colour[k][c] / 4;
-                            }
-                            out[3] += if out[3] == 192 { 63 } else { 64 };
-                        }
-                    }
-                });
-            }
-        });
-        out
+        raster(w, h, tris)
     }
+}
+
+fn raster(w: usize, h: usize, mut tris: Vec<Tri>) -> Vec<u8> {
+    // Nearest first: whatever is behind is skipped without being coloured.
+    // Then the see-through ones, furthest first.
+    let near = |t: &Tri| t.v.iter().map(|v| v.iz).sum::<f32>();
+    tris.sort_unstable_by(|a, b| a.blend.cmp(&b.blend).then_with(|| if a.blend { near(a).total_cmp(&near(b)) } else { near(b).total_cmp(&near(a)) }));
+
+    // horizontal bands, one per core
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4);
+    let rows = h.div_ceil(threads).max(1);
+    let mut out = vec![0u8; w * h * 4];
+    std::thread::scope(|scope| {
+        for (i, band) in out.chunks_mut((rows * w * 4).max(1)).enumerate() {
+            let tris = &tris;
+            scope.spawn(move || {
+                let mut px = vec![Pixel::default(); band.len() / 4];
+                for t in tris {
+                    fill(&mut px, w, i * rows, t);
+                }
+                for (p, out) in px.iter().zip(band.chunks_exact_mut(4)) {
+                    for k in (0..4).filter(|k| p.depth[*k] > 0.0) {
+                        for c in 0..3 {
+                            out[c] += p.colour[k][c] / 4;
+                        }
+                        out[3] += if out[3] == 192 { 63 } else { 64 };
+                    }
+                }
+            });
+        }
+    });
+    out
 }
 
 /// Draw one triangle into a band of the picture starting at row `top`.
@@ -905,14 +951,25 @@ fn fill(px: &mut [Pixel], w: usize, top: usize, t: &Tri) {
             let iz = a.iz * wa + b.iz * wb + c.iz * wc;
             let persp = |p: f32, q: f32, r: f32| (p * a.iz * wa + q * b.iz * wb + r * c.iz * wc) / iz;
             let texel = t.tex.map_or([255.0; 4], |t| t.sample(persp(a.uv[0], b.uv[0], c.uv[0]), persp(a.uv[1], b.uv[1], c.uv[1])));
-            if texel[3] < 100.0 {
+            let alpha = texel[3] * t.tint[3] as f32 / (255.0 * 255.0);
+            if t.blend && alpha < 0.02 || !t.blend && texel[3] < 100.0 {
                 continue; // cut-out (hair, straps)
             }
             let light = a.light * wa + b.light * wb + c.light * wc;
-            let colour = std::array::from_fn(|i| (texel[i] * t.tint[i] as f32 / 255.0 * light).min(255.0) as u8);
+            let shine = (a.shine * wa + b.shine * wb + c.shine * wc) * t.gloss * 255.0;
+            let colour: [f32; 3] = std::array::from_fn(|i| (texel[i] * t.tint[i] as f32 / 255.0 * light + shine).min(255.0));
             for k in (0..4).filter(|k| hit[*k] > 0.0) {
+                if t.blend {
+                    // over nothing: as if in front of the dark backdrop
+                    let under = if p.depth[k] > 0.0 { p.colour[k].map(f32::from) } else { [30.0; 3] };
+                    p.colour[k] = std::array::from_fn(|i| (under[i] + (colour[i] - under[i]) * alpha) as u8);
+                    if p.depth[k] > 0.0 {
+                        continue;
+                    }
+                } else {
+                    p.colour[k] = colour.map(|c| c as u8);
+                }
                 p.depth[k] = hit[k];
-                p.colour[k] = colour;
             }
         }
     }

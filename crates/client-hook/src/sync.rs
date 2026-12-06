@@ -140,15 +140,6 @@ struct LocalCar {
     pos: Vec3,
 }
 
-/// A car saved in the garage (sa-coop/garage.json).
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
-struct SavedVehicle {
-    name: String,
-    model: u16,
-    colors: [u8; 2],
-    tuning: protocol::Tuning,
-}
-
 /// Our copy of a ped another player owns (their bodyguard etc.).
 struct OwnedLocal {
     state: protocol::OwnedPed,
@@ -183,7 +174,9 @@ pub struct Sync {
     car_ammo: (u8, u32, u32),
     car_shot: Instant,
     car_combat_sent: (bool, Instant),
-    garage: Vec<SavedVehicle>,
+    garage: Vec<protocol::SavedVehicle>,
+    /// read from disk since the menu was opened
+    garage_fresh: bool,
     garage_page: Option<(bool, usize)>,
     menu_ped_info: HashMap<Handle, (u16, u16)>,
     next_owned_id: u16,
@@ -334,6 +327,7 @@ impl Sync {
             menu: crate::menu::Menu::new(&peds, &clothes, &skin_names),
             powers: crate::powers::Powers::new(),
             garage: load_garage(),
+            garage_fresh: false,
             car_ammo: (0, 0, 0),
             was_on_mission: false,
             chat: None,
@@ -676,6 +670,12 @@ impl Sync {
 
     fn update_menu(&mut self, pchar: Handle, me: usize, car: Option<Handle>) {
         self.refresh_tuning_page(car);
+        if self.menu.open && !self.garage_fresh {
+            // the launcher adds cars to the same file
+            self.garage = load_garage();
+            self.garage_page = None;
+        }
+        self.garage_fresh = self.menu.open;
         if self.menu.open {
             let key = (car.is_some(), self.garage.len());
             if self.garage_page != Some(key) {
@@ -812,7 +812,8 @@ impl Sync {
                 let (name, _) = self.model_info(model);
                 let n = self.garage.iter().filter(|g| g.model == model).count() + 1;
                 let label = if n > 1 { format!("{name} {n}") } else { name };
-                self.garage.push(SavedVehicle { name: label.clone(), model, colors, tuning });
+                self.garage = load_garage();
+                self.garage.push(protocol::SavedVehicle { name: label.clone(), model, colors, tuning });
                 save_garage(&self.garage);
                 self.garage_page = None;
                 self.menu.notify(format!("Saved {label}"));
@@ -2728,11 +2729,11 @@ fn garage_path() -> Option<std::path::PathBuf> {
     crate::log::dir().map(|d| d.join("garage.json"))
 }
 
-fn load_garage() -> Vec<SavedVehicle> {
+fn load_garage() -> Vec<protocol::SavedVehicle> {
     garage_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-fn save_garage(list: &[SavedVehicle]) {
+fn save_garage(list: &[protocol::SavedVehicle]) {
     if let (Some(p), Ok(json)) = (garage_path(), serde_json::to_vec_pretty(list)) {
         let tmp = p.with_extension("json.tmp");
         if std::fs::write(&tmp, json).is_ok() {

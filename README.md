@@ -139,6 +139,16 @@ Other players see your aura and your flight, and your blasts fly and explode on 
 
 The launcher's Character tab shows your character in 3D, read from your own game files: drag to turn, scroll to zoom, double-click to reset. Parts of CJ left on "(default)" show his starting clothes; in the game he wears whatever your save has. `sa-coop --character` opens straight to this tab.
 
+## Vehicles and vehicle mods
+
+The launcher's Vehicles tab shows every vehicle in 3D. Pick its colours and **Save to garage**, then spawn it in the game from F7 → garage.
+
+**Custom vehicles:** drop a San Andreas vehicle mod (.zip, .7z, .rar, or its .dff and .txd) on that tab. Each takes the place of a normal vehicle; if its files are named after one it's used straight away, otherwise choose which. Changes take effect the next time the game starts.
+
+- Mods live in `<game>/sa-coop/vehicles/` and are packed into `sa-coop/vehicles.img`, which the mod has the game read before its own archives. The game's files aren't changed: untick a mod, or start the game without SA Co-op, and the normal vehicle is back.
+- Models that would crash the game (no collision data, missing wheels, wrong kind of vehicle) are refused. If one still causes crashes, untick it.
+- Only the look changes: handling, tuning parts and colours are the replaced vehicle's. Other players see the mod if they've added it too.
+
 ## Custom skins
 
 Download character models yourself (a `.dff` plus a `.txd` with the same name, e.g. `goku.dff` and `goku.txd`). Put them in `<game folder>/sa-coop/skins/`.

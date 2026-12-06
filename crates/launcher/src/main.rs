@@ -5,6 +5,7 @@ mod launch;
 mod settings;
 mod status;
 mod theme;
+mod vehicles;
 mod viewer;
 
 use eframe::egui::{self, Color32, RichText};
@@ -65,6 +66,7 @@ fn icon() -> egui::IconData {
 enum Tab {
     Play,
     Character,
+    Vehicles,
     Host,
     Status,
     Settings,
@@ -89,6 +91,7 @@ enum BgResult {
 struct App {
     logo: Option<egui::TextureHandle>,
     viewer: viewer::Viewer,
+    vehicles: vehicles::VehiclesTab,
     tab: Tab,
     settings: Settings,
     peds: Vec<PedModel>,
@@ -120,7 +123,12 @@ impl App {
         let mut app = App {
             logo: None,
             viewer: viewer::Viewer::new(),
-            tab: if std::env::args().any(|a| a == "--character") { Tab::Character } else { Tab::Play },
+            vehicles: vehicles::VehiclesTab::new(),
+            tab: match std::env::args().nth(1).as_deref() {
+                Some("--character") => Tab::Character,
+                Some("--vehicles") => Tab::Vehicles,
+                _ => Tab::Play,
+            },
             settings,
             peds: vec![],
             clothes: vec![],
@@ -807,8 +815,11 @@ impl eframe::App for App {
                 ui.add_space(10.0);
                 ui.spacing_mut().button_padding = egui::vec2(16.0, 6.0);
                 ui.spacing_mut().item_spacing.x = 4.0;
-                for (t, name) in [(Tab::Play, "Servers"), (Tab::Character, "Character"), (Tab::Host, "Host"), (Tab::Status, "Status & logs"), (Tab::Settings, "Settings")] {
+                for (t, name) in [(Tab::Play, "Servers"), (Tab::Character, "Character"), (Tab::Vehicles, "Vehicles"), (Tab::Host, "Host"), (Tab::Status, "Status & logs"), (Tab::Settings, "Settings")] {
                     if theme::tab(ui, self.tab == t, name).clicked() {
+                        if t == Tab::Vehicles {
+                            self.vehicles.opened();
+                        }
                         self.tab = t;
                     }
                 }
@@ -831,6 +842,10 @@ impl eframe::App for App {
         });
         match self.tab {
             Tab::Character => self.ui_character(ui),
+            Tab::Vehicles => {
+                let game = self.game();
+                self.vehicles.ui(ui, &game, &self.settings.game_dir);
+            }
             tab => {
                 let central = egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(egui::Margin::symmetric(18, 12));
                 egui::CentralPanel::default().frame(central).show(ui, |ui| match tab {
@@ -845,7 +860,7 @@ impl eframe::App for App {
                         }
                     }
                     Tab::Settings => self.ui_settings(ui),
-                    Tab::Character => {}
+                    Tab::Character | Tab::Vehicles => {}
                 });
             }
         }

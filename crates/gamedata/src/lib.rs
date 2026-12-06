@@ -4,6 +4,7 @@
 
 pub mod model;
 pub mod skins;
+pub mod vehicle_mods;
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -28,6 +29,15 @@ pub struct VehicleModel {
     pub id: u16,
     pub name: String,
     pub kind: String,
+    /// texture archive
+    #[serde(default)]
+    pub txd: String,
+    /// key of its shown name in the game's text
+    #[serde(default)]
+    pub title_key: String,
+    /// rear wheel size compared to the front
+    #[serde(default)]
+    pub rear_wheel_ratio: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -108,11 +118,98 @@ pub fn parse_vehicles(text: &str) -> Vec<VehicleModel> {
     ide_section(text, "cars")
         .into_iter()
         .filter_map(|f| {
+            // the game splits on spaces as well as commas, and some rows rely on it
+            let f: Vec<&str> = f.iter().flat_map(|x| x.split_whitespace()).collect();
+            let size = |i: usize| f.get(i).and_then(|v| v.parse::<f32>().ok()).filter(|v| *v > 0.05);
+            let text = |i: usize| f.get(i).map(|v| v.to_string()).unwrap_or_default();
             Some(VehicleModel {
                 id: f.first()?.parse().ok()?,
-                name: f.get(1)?.clone(),
-                kind: f.get(3).cloned().unwrap_or_default(),
+                name: f.get(1)?.to_string(),
+                txd: text(2),
+                kind: text(3),
+                title_key: text(5),
+                rear_wheel_ratio: size(12).zip(size(13)).map_or(1.0, |(front, rear)| rear / front),
             })
+        })
+        .collect()
+}
+
+/// carcols.dat: the paint palette, and the combinations each vehicle comes in.
+#[derive(Clone, Debug, Default)]
+pub struct CarColours {
+    pub palette: Vec<[u8; 3]>,
+    stock: std::collections::HashMap<String, Vec<[u8; 4]>>,
+}
+
+impl CarColours {
+    pub fn parse(text: &str) -> CarColours {
+        let mut out = CarColours::default();
+        let mut section = "";
+        for line in text.lines() {
+            let l = strip_comment(line);
+            let l = l.trim();
+            match l {
+                "" => {}
+                "col" => section = "col",
+                "car" => section = "car",
+                "car4" => section = "car4",
+                "end" => section = "",
+                _ => {
+                    let (name, rest) = if section == "col" { ("", l) } else { l.split_once(',').unwrap_or((l, "")) };
+                    let n: Vec<u8> = rest.split(|c: char| !c.is_ascii_digit()).filter_map(|v| v.parse().ok()).collect();
+                    match section {
+                        "col" if n.len() >= 3 => out.palette.push([n[0], n[1], n[2]]),
+                        "car" | "car4" => {
+                            let step = if section == "car" { 2 } else { 4 };
+                            let sets = n.chunks_exact(step).map(|c| [c[0], c[1], c.get(2).copied().unwrap_or(0), c.get(3).copied().unwrap_or(0)]).collect();
+                            out.stock.insert(name.trim().to_ascii_lowercase(), sets);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The colours this vehicle is sold in (palette numbers).
+    pub fn stock(&self, vehicle: &str) -> &[[u8; 4]] {
+        self.stock.get(&vehicle.to_ascii_lowercase()).map_or(&[], |v| v)
+    }
+
+    pub fn rgb(&self, set: [u8; 4]) -> [[u8; 3]; 4] {
+        set.map(|i| self.palette.get(i as usize).copied().unwrap_or([200; 3]))
+    }
+}
+
+/// Look up `keys` in the main table of a SA text file (.gxt).
+fn gxt_lookup(d: &[u8], keys: &[&str]) -> Vec<Option<String>> {
+    let u32_at = |o: usize| Some(u32::from_le_bytes(d.get(o..o.checked_add(4)?)?.try_into().ok()?));
+    // the game's key hash: CRC-32 without the final flip
+    let hash = |k: &str| {
+        k.bytes().fold(u32::MAX, |mut c, b| {
+            c ^= b.to_ascii_uppercase() as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+            }
+            c
+        })
+    };
+    let read = || -> Option<(std::collections::HashMap<u32, usize>, usize)> {
+        if d.get(4..8)? != b"TABL" || d.get(12..16)? != b"MAIN" {
+            return None;
+        }
+        let t = u32_at(20)? as usize;
+        let size = u32_at(t.checked_add(4)?)? as usize;
+        let map = (0..size / 8).map_while(|i| Some((u32_at(t + 12 + i * 8)?, u32_at(t + 8 + i * 8)? as usize))).collect();
+        Some((map, t.checked_add(16)?.checked_add(size)?))
+    };
+    let Some((map, text)) = read() else { return vec![None; keys.len()] };
+    keys.iter()
+        .map(|k| {
+            let s = d.get(text.checked_add(*map.get(&hash(k))?)?..)?;
+            let end = s.iter().position(|c| *c == 0)?;
+            Some(s[..end].iter().map(|c| *c as char).collect())
         })
         .collect()
 }
@@ -454,6 +551,17 @@ impl GameInstall {
 
     pub fn vehicles(&self) -> io::Result<Vec<VehicleModel>> {
         Ok(parse_vehicles(&read_lossy(&self.data("vehicles.ide"))?))
+    }
+
+    pub fn car_colours(&self) -> io::Result<CarColours> {
+        Ok(CarColours::parse(&read_lossy(&self.data("carcols.dat"))?))
+    }
+
+    /// Names as the game shows them ("Landstalker"), by model id.
+    pub fn vehicle_titles(&self, vehicles: &[VehicleModel]) -> std::collections::HashMap<u16, String> {
+        let text = std::fs::read(self.root.join("text/american.gxt")).unwrap_or_default();
+        let keys: Vec<&str> = vehicles.iter().map(|v| v.title_key.as_str()).collect();
+        vehicles.iter().zip(gxt_lookup(&text, &keys)).filter_map(|(v, t)| Some((v.id, t.filter(|t| !t.is_empty())?))).collect()
     }
 
     pub fn clothes(&self) -> io::Result<Vec<ClothingOption>> {

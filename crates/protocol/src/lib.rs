@@ -275,6 +275,17 @@ pub struct Tuning {
     pub wheel_colour: Option<u8>,
 }
 
+/// A car saved in the player's garage (`<game>/sa-coop/garage.json`, shared by
+/// the launcher and the in-game menu).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SavedVehicle {
+    pub name: String,
+    pub model: u16,
+    pub colors: [u8; 2],
+    #[serde(default)]
+    pub tuning: Tuning,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct VehicleInfo {
     pub id: VehicleId,

@@ -13,6 +13,7 @@ mod net;
 mod powers;
 mod menu;
 mod sync;
+mod vehicle_mods;
 mod wheels;
 
 use protocol::Appearance;
@@ -210,6 +211,8 @@ fn init(hinst: *mut c_void) {
             crate::log!("CdStreamSync stub not as expected ({stub:02x?}); not patched");
         }
     }
+
+    vehicle_mods::install(&dir.join("vehicles.img"));
 
     let net = net::start(cfg.server.clone(), cfg.name.clone(), cfg.appearance.clone());
     *SYNC.lock().unwrap() = Some(sync::Sync::new(net, cfg.appearance, dir.parent().map(|p| p.to_path_buf()).unwrap_or_default()));
