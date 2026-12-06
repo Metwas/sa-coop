@@ -135,6 +135,10 @@ Turn them on in **F7 → Super powers**. They work on foot:
 
 Other players see your aura and your flight, and your blasts fly and explode on their screens too. Explosions hurt whoever is caught in them.
 
+## Character preview
+
+The launcher's Character tab shows your character in 3D, read from your own game files: drag to turn, scroll to zoom, double-click to reset. Parts of CJ left on "(default)" show his starting clothes; in the game he wears whatever your save has. `sa-coop --character` opens straight to this tab.
+
 ## Custom skins
 
 Download character models yourself (a `.dff` plus a `.txd` with the same name, e.g. `goku.dff` and `goku.txd`). Put them in `<game folder>/sa-coop/skins/`.

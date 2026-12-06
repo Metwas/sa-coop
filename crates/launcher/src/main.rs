@@ -5,6 +5,7 @@ mod launch;
 mod settings;
 mod status;
 mod theme;
+mod viewer;
 
 use eframe::egui::{self, Color32, RichText};
 use gamedata::{body_part_name, ClothingOption, ExeVersion, GameInstall, PedModel, BODY_PARTS};
@@ -87,6 +88,7 @@ enum BgResult {
 
 struct App {
     logo: Option<egui::TextureHandle>,
+    viewer: viewer::Viewer,
     tab: Tab,
     settings: Settings,
     peds: Vec<PedModel>,
@@ -117,7 +119,8 @@ impl App {
         let settings = Settings::load();
         let mut app = App {
             logo: None,
-            tab: Tab::Play,
+            viewer: viewer::Viewer::new(),
+            tab: if std::env::args().any(|a| a == "--character") { Tab::Character } else { Tab::Play },
             settings,
             peds: vec![],
             clothes: vec![],
@@ -498,7 +501,7 @@ impl App {
 
     fn ui_character(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
-        egui::Panel::left("ped_list").default_size(300.0).resizable(true).show(ui, |ui| {
+        egui::Panel::left("ped_list").default_size(250.0).resizable(true).show(ui, |ui| {
             ui.heading("Character model");
             ui.add(egui::TextEdit::singleline(&mut self.ped_filter).hint_text("search…"));
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -535,6 +538,10 @@ impl App {
                 }
             });
         });
+        egui::Panel::right("character_view").default_size(340.0).min_size(180.0).resizable(true).show(ui, |ui| {
+            let game = self.game();
+            self.viewer.ui(ui, &game, &self.settings.game_dir, &self.settings.appearance, &self.peds);
+        });
         egui::CentralPanel::default().show(ui, |ui| {
             self.ui_custom_skins(ui);
             ui.separator();
@@ -555,7 +562,7 @@ impl App {
                     ui.label(body_part_name(part));
                     let current = self.settings.appearance.clothes.iter().find(|c| c.body_part == part).cloned();
                     let text = current.as_ref().map(|c| format!("{} / {}", c.texture, c.model)).unwrap_or_else(|| "(default)".into());
-                    egui::ComboBox::from_id_salt(("part", part)).selected_text(text).width(320.0).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt(("part", part)).selected_text(text).width(220.0).truncate().show_ui(ui, |ui| {
                         if ui.selectable_label(current.is_none(), "(default)").clicked() {
                             self.settings.appearance.clothes.retain(|c| c.body_part != part);
                             changed = true;

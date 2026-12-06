@@ -2,6 +2,7 @@
 //! peds.ide (character models), vehicles.ide, shopping.dat (CJ clothes),
 //! data/Paths/NODES*.DAT (road graph for server-side traffic), and exe version detection.
 
+pub mod model;
 pub mod skins;
 
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,13 @@ use std::path::{Path, PathBuf};
 pub struct PedModel {
     pub id: u16,
     pub name: String,
+    /// texture archive
+    #[serde(default)]
+    pub txd: String,
     pub ped_type: String,
+    /// how they stand and walk ("man", "woman", "fatman", ...)
+    #[serde(default)]
+    pub anim_group: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -88,7 +95,9 @@ pub fn parse_peds(text: &str) -> Vec<PedModel> {
             let id = f.first()?.parse().ok()?;
             let name = f.get(1)?.clone();
             let ped_type = f.get(3).cloned().unwrap_or_default();
-            Some(PedModel { id, name, ped_type })
+            let txd = f.get(2).cloned().unwrap_or_default();
+            let anim_group = f.get(5).cloned().unwrap_or_default();
+            Some(PedModel { id, name, txd, ped_type, anim_group })
         })
         .collect();
     v.sort_by_key(|p| p.id);
