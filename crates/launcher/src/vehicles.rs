@@ -7,6 +7,7 @@ use eframe::egui::{self, Color32, RichText};
 use gamedata::model::vehicle::{self, Showroom, Vehicle};
 use gamedata::model::{Picture, View};
 use gamedata::vehicle_mods::{self, VehicleMod};
+use gamedata::sounds;
 use gamedata::{CarColours, GameInstall, TuningData, VehicleModel};
 use protocol::{SavedVehicle, Tuning};
 use std::collections::HashMap;
@@ -38,6 +39,10 @@ struct Loaded {
     titles: HashMap<u16, String>,
     colours: CarColours,
     tuning: TuningData,
+    /// the game's engine sounds, once looked for
+    stock_sounds: Option<Option<sounds::Stock>>,
+    /// which vehicles' can be changed
+    engines: HashMap<u16, bool>,
     mods: Vec<VehicleMod>,
     /// None: the file is there but unreadable, so leave it alone
     garage: Option<Vec<SavedVehicle>>,
@@ -65,6 +70,8 @@ pub struct VehiclesTab {
     /// what the palette colours: main, second, wheels
     painting: usize,
     message: Option<Result<String, String>>,
+    /// what's in the sound folder: folder, when looked, (sound, file)
+    sounds: Option<(PathBuf, std::time::Instant, Vec<(&'static str, String)>)>,
     turntable: Turntable,
 }
 
@@ -82,6 +89,8 @@ impl Loaded {
             garage: read_garage(&game.root),
             garage_time: garage_time(&game.root),
             tuning: game.tuning().unwrap_or_default(),
+            stock_sounds: None,
+            engines: HashMap::new(),
             colours: game.car_colours().unwrap_or_default(),
             list,
             titles,
@@ -176,6 +185,7 @@ impl VehiclesTab {
             open: None,
             painting: 0,
             message: None,
+            sounds: None,
             turntable: Turntable::new(View { yaw: 0.6, pitch: 0.2, zoom: 1.0 }, false),
         }
     }
@@ -366,6 +376,53 @@ impl VehiclesTab {
         ok
     }
 
+    /// Where the sounds of what's shown go.
+    fn sound_folder(&self) -> Option<PathBuf> {
+        let l = self.loaded.as_ref()?;
+        if let Pick::Mod(n) = &self.pick {
+            let dir = l.mods.iter().find(|m| m.name == *n).and_then(|m| m.sound_folder(&l.root));
+            if dir.is_some() {
+                return dir;
+            }
+        }
+        Some(sounds::folder(&l.root, &l.target(&self.pick)?.name))
+    }
+
+    fn ui_sounds(&mut self, ui: &mut egui::Ui, v: &VehicleModel) {
+        let Some(dir) = self.sound_folder() else { return };
+        let Some(l) = &mut self.loaded else { return };
+        let root = l.root.clone();
+        let stock = l.stock_sounds.get_or_insert_with(|| sounds::Stock::open(&root)).as_mut();
+        let Some(stock) = stock else { return };
+        let takes = *l.engines.entry(v.id).or_insert_with(|| stock.takes(v.id));
+        if !takes {
+            return;
+        }
+        // (looking in the folder every frame would be a waste)
+        if self.sounds.as_ref().is_none_or(|(d, at, _)| *d != dir || at.elapsed().as_secs() >= 2) {
+            let found = sounds::assign(&sounds::wavs_in(&dir, 3), Some(stock));
+            let found = found.into_iter().map(|(i, p)| (sounds::SOUNDS[i].0, p.file_name().unwrap_or_default().to_string_lossy().into_owned())).collect();
+            self.sounds = Some((dir.clone(), std::time::Instant::now(), found));
+        }
+        theme::card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("🔊 Engine sound").strong());
+            let found = self.sounds.iter().flat_map(|s| &s.2);
+            let mut any = false;
+            for (name, file) in found {
+                ui.label(format!("{name}: {file}"));
+                any = true;
+            }
+            if !any {
+                ui.label("Standard. Drop .wav files here to change it, named idle, rev, accel, cruise or decel; or one called engine for all of them.");
+            }
+            if ui.button("📂 Open folder").clicked() {
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::process::Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(&dir).spawn();
+            }
+        });
+    }
+
     /// Name and save buttons, always in view.
     fn ui_save(&mut self, ui: &mut egui::Ui) {
         let Some(l) = &self.loaded else { return };
@@ -451,6 +508,8 @@ impl VehiclesTab {
         if let Some(v) = target.filter(|v| !matches!(v.kind.to_lowercase().as_str(), "train" | "trailer")) {
             ui.add_space(6.0);
             self.ui_tuning(ui, &v);
+            ui.add_space(6.0);
+            self.ui_sounds(ui, &v);
         }
         ui.add_space(6.0);
         self.ui_mods_folder(ui);
@@ -706,6 +765,18 @@ impl VehiclesTab {
         let files: Vec<PathBuf> = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| p.exists()).collect());
         let Some(l) = &self.loaded else { return };
         if files.is_empty() {
+            return;
+        }
+        // sounds alone are for the vehicle that's showing
+        let wav = |p: &PathBuf| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+        if files.iter().all(wav) {
+            let Some(dir) = self.sound_folder() else { return };
+            let copied = std::fs::create_dir_all(&dir).and_then(|_| files.iter().try_for_each(|f| std::fs::copy(f, dir.join(f.file_name().unwrap_or_default())).map(drop)));
+            self.sounds = None;
+            self.rescan();
+            if let Err(e) = copied {
+                self.message = Some(Err(format!("Couldn't copy the sounds: {e}")));
+            }
             return;
         }
         let before: Vec<String> = l.mods.iter().map(|m| m.name.clone()).collect();

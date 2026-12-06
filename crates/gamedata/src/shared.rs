@@ -29,13 +29,14 @@ pub const MAX_FILE: u32 = 40 * 1024 * 1024;
 pub const MAX_MODS: usize = 60;
 /// Everything one server hands out.
 pub const MAX_TOTAL: u64 = 2 << 30;
+const SOUNDS: u8 = 11;
 const MAX_MESSAGE: u32 = 4 << 20;
 /// How long the other end may go quiet.
 pub const PATIENCE: Duration = Duration::from_secs(20);
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ModFile {
-    /// 0: model, 1: textures, 2..=10: paint job 1..=9
+    /// 0: model, 1: textures, 2..=10: paint job 1..=9, 11: engine sounds
     pub role: u8,
     pub size: u32,
     /// of the contents; 32 hex digits
@@ -123,9 +124,8 @@ impl Package {
         !self.name.is_empty()
             && clean_name(&self.name) == self.name
             && roles.len() == self.files.len()
-            && roles.contains(&0)
-            && roles.contains(&1)
-            && roles.iter().all(|r| *r <= if self.replaces.is_some() { 10 } else { 1 })
+            && (roles.contains(&0) && roles.contains(&1) || roles.len() == 1 && roles.contains(&SOUNDS))
+            && roles.iter().all(|r| *r <= if self.replaces.is_some() { SOUNDS } else { 1 })
             && self.files.iter().all(|f| is_hash(&f.hash) && (1..=MAX_FILE).contains(&f.size))
             && self.replaces.as_ref().is_none_or(|r| r.len() <= 20 && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
     }
@@ -144,6 +144,7 @@ impl Package {
         self.dir(root).join(match role {
             0 => "model.dff".to_string(),
             1 => "model.txd".to_string(),
+            SOUNDS => "model.snd".to_string(),
             n => format!("model{}.txd", n - 1),
         })
     }
@@ -152,6 +153,13 @@ impl Package {
         self.files.iter().all(|f| self.path(root, f.role).metadata().is_ok_and(|m| m.len() == f.size as u64))
     }
 
+    /// (or it's only a sound)
+    pub fn has_model(&self) -> bool {
+        self.files.iter().any(|f| f.role == 0)
+    }
+    pub fn sounds(&self, root: &Path) -> PathBuf {
+        self.path(root, SOUNDS)
+    }
     pub fn dff(&self, root: &Path) -> PathBuf {
         self.path(root, 0)
     }
@@ -159,7 +167,7 @@ impl Package {
         self.path(root, 1)
     }
     pub fn paintjobs(&self, root: &Path) -> Vec<PathBuf> {
-        self.files.iter().filter(|f| f.role >= 2).map(|f| self.path(root, f.role)).collect()
+        self.files.iter().filter(|f| (2..SOUNDS).contains(&f.role)).map(|f| self.path(root, f.role)).collect()
     }
 }
 
@@ -186,7 +194,15 @@ fn mine(root: &Path, vehicles: &[VehicleModel]) -> Vec<(Package, Vec<PathBuf>)> 
     for m in vehicle_mods::scan(root, vehicles).into_iter().filter(|m| m.usable() && m.shared_by.is_none()) {
         let mut files = vec![(0, m.dff.clone()), (1, m.txd.clone())];
         files.extend(m.paintjobs().into_iter().map(|(n, p)| (n + 2, p.to_path_buf())));
+        if let Some(f) = sound_file(root, &m.name, &m.wavs(root)) {
+            files.push((SOUNDS, f));
+        }
         found.push((m.name, m.replaces.map(|r| r.to_ascii_lowercase()), files));
+    }
+    for v in vehicles {
+        if let Some(f) = sound_file(root, &v.name, &crate::sounds::wavs_in(&crate::sounds::folder(root, &v.name), 3)) {
+            found.push((format!("{} sound", v.name), Some(v.name.to_ascii_lowercase()), vec![(SOUNDS, f)]));
+        }
     }
     for s in skins::scan(&root.join(skins::SKINS_DIR)) {
         if readable(&s.dff, &s.txd) {
@@ -208,6 +224,15 @@ fn mine(root: &Path, vehicles: &[VehicleModel]) -> Vec<(Package, Vec<PathBuf>)> 
     }
     out.truncate(MAX_MODS);
     out
+}
+
+/// A mod's sounds, made ready to send.
+fn sound_file(root: &Path, name: &str, wavs: &[PathBuf]) -> Option<PathBuf> {
+    let d = crate::sounds::to_share(root, wavs)?;
+    let dir = root.join("sa-coop/outbox");
+    let file = dir.join(hash(name.as_bytes()));
+    fs::create_dir_all(&dir).and_then(|_| fs::write(&file, d)).ok()?;
+    Some(file)
 }
 
 // ---------------------------------------------------------------- messages
@@ -359,6 +384,8 @@ mod tests {
         assert!(!Package { files: vec![f(0)], ..good.clone() }.is_sane());
         assert!(!Package { files: vec![f(0), f(1), f(2)], ..good.clone() }.is_sane());
         assert!(Package { files: vec![f(0), f(1), f(2)], replaces: Some("elegy".into()), ..good.clone() }.is_sane());
+        assert!(!Package { files: vec![f(11)], ..good.clone() }.is_sane());
+        assert!(Package { files: vec![f(11)], replaces: Some("elegy".into()), ..good.clone() }.is_sane());
         assert!(!Package { replaces: Some("../x".into()), ..good.clone() }.is_sane());
         assert!(!Package { name: "a\tb".into(), ..good.clone() }.is_sane());
         let mut bad = good.clone();

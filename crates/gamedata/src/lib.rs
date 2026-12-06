@@ -5,6 +5,7 @@
 pub mod model;
 pub mod shared;
 pub mod skins;
+pub mod sounds;
 pub mod vehicle_mods;
 
 use serde::{Deserialize, Serialize};

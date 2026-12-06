@@ -50,14 +50,14 @@ fn is(p: &Path, ext: &str) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }
 
-/// Models and textures under `dir`.
+/// Models, textures and sounds under `dir`.
 fn files_in(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let (p, Ok(ty)) = (e.path(), e.file_type()) else { continue };
         if ty.is_dir() && depth > 0 {
             files_in(&p, depth - 1, out);
-        } else if ty.is_file() && (is(&p, "dff") || is(&p, "txd")) {
+        } else if ty.is_file() && (is(&p, "dff") || is(&p, "txd") || is(&p, "wav")) {
             out.push(p);
         }
     }
@@ -110,6 +110,9 @@ pub fn scan(root: &Path, vehicles: &[VehicleModel]) -> Vec<VehicleMod> {
     // after the player's own, which come first
     for s in crate::shared::load(root) {
         let p = &s.package;
+        if !p.has_model() {
+            continue; // just a sound
+        }
         let Some(v) = vehicles.iter().find(|v| p.replaces.as_ref().is_some_and(|r| v.name.eq_ignore_ascii_case(r))) else { continue };
         let mut name = format!("{} ({})", p.name, s.from);
         while out.iter().any(|m: &VehicleMod| m.name == name) {
@@ -164,6 +167,26 @@ impl VehicleMod {
         self.paintjobs.iter().filter_map(|p| Some((n(p)? as u8, p.as_path()))).collect()
     }
 
+    /// Its engine sounds: those in its folder.
+    pub fn wavs(&self, root: &Path) -> Vec<PathBuf> {
+        match self.sound_folder(root) {
+            Some(dir) => crate::sounds::wavs_in(&dir, 3),
+            None => vec![],
+        }
+    }
+
+    /// Where to put them. None: not ours to change, or it has no folder.
+    pub fn sound_folder(&self, root: &Path) -> Option<PathBuf> {
+        let dir = self.dff.parent()?;
+        (self.shared_by.is_none() && dir != root.join(DIR)).then(|| dir.to_path_buf())
+    }
+
+    /// Another player's mod's sounds.
+    pub fn shared_sounds(&self) -> Option<PathBuf> {
+        self.shared_by.as_ref()?;
+        Some(self.dff.with_extension("snd")).filter(|p| p.exists())
+    }
+
     pub fn usable(&self) -> bool {
         self.enabled && self.problem.is_none() && self.replaces.is_some()
     }
@@ -172,6 +195,12 @@ impl VehicleMod {
 /// Remember the choices and pack the enabled mods for the game, which picks
 /// them up when it next starts. Returns how many are in.
 pub fn apply(root: &Path, mods: &[VehicleMod], vehicles: &[VehicleModel]) -> io::Result<usize> {
+    let n = pack(root, mods, vehicles)?;
+    crate::sounds::install(root, mods, vehicles)?;
+    Ok(n)
+}
+
+fn pack(root: &Path, mods: &[VehicleMod], vehicles: &[VehicleModel]) -> io::Result<usize> {
     let choices: BTreeMap<&str, Choice> = mods.iter().map(|m| (m.name.as_str(), Choice { replaces: m.replaces.clone(), enabled: m.enabled })).collect();
     fs::create_dir_all(root.join(DIR))?;
     fs::write(root.join(CHOICES), serde_json::to_vec_pretty(&choices)?)?;
@@ -210,7 +239,7 @@ pub fn add(root: &Path, dropped: &[PathBuf]) -> Result<String, String> {
     let mut loose = vec![];
     let mut added = vec![];
     for p in dropped {
-        if is(p, "dff") || is(p, "txd") {
+        if is(p, "dff") || is(p, "txd") || is(p, "wav") {
             loose.push(p.clone());
         } else if p.is_dir() {
             let mut files = vec![];
@@ -258,21 +287,21 @@ fn copy_in(root: &Path, name: &str, files: &[PathBuf]) -> Result<String, String>
     Ok(stem(&to))
 }
 
-/// Take just the models and textures out of an archive. Folder names inside it
+/// Take just the models, textures and sounds out of an archive. Folder names inside it
 /// are ignored, so nothing can land outside `to`.
 fn unpack(archive: &Path, to: &Path) -> Result<(), String> {
     let archive = fs::canonicalize(archive).map_err(|e| e.to_string())?;
     let mut tries: Vec<Command> = vec![];
     let mut seven = Command::new("7z");
-    seven.args(["e", "-y", "-aou", "-r", "-p-"]).arg(format!("-o{}", to.display())).arg("--").arg(&archive).args(["*.dff", "*.txd", "*.DFF", "*.TXD"]);
+    seven.args(["e", "-y", "-aou", "-r", "-p-"]).arg(format!("-o{}", to.display())).arg("--").arg(&archive).args(["*.dff", "*.txd", "*.wav", "*.DFF", "*.TXD", "*.WAV"]);
     if is(&archive, "zip") {
         let mut c = Command::new("unzip");
-        c.args(["-q", "-o", "-j", "-C"]).arg(&archive).args(["*.dff", "*.txd", "-d"]).arg(to);
+        c.args(["-q", "-o", "-j", "-C"]).arg(&archive).args(["*.dff", "*.txd", "*.wav", "-d"]).arg(to);
         tries.push(c);
     }
     if is(&archive, "rar") {
         let mut c = Command::new("unrar");
-        c.args(["e", "-y", "-inul", "-p-", "--"]).arg(&archive).args(["*.dff", "*.txd"]).arg(format!("{}/", to.display()));
+        c.args(["e", "-y", "-inul", "-p-", "--"]).arg(&archive).args(["*.dff", "*.txd", "*.wav"]).arg(format!("{}/", to.display()));
         tries.push(c);
     }
     tries.push(seven);

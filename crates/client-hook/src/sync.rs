@@ -2636,7 +2636,7 @@ impl Sync {
                     }
                     unsafe {
                         if v.traffic {
-                            steer_traffic(v, h, ptr, my_pos);
+                            steer_traffic(v, h, ptr, my_pos, dt);
                         } else if player_driver {
                             steer_remote_vehicle(v, h, ptr);
                         } else if v.owner.is_some() && !v.timeline.is_empty() {
@@ -3463,7 +3463,7 @@ fn walk_path(path: &[Vec3], mut dist: f32) -> Vec3 {
     *path.last().unwrap()
 }
 
-unsafe fn steer_traffic(v: &mut NetVehicle, h: Handle, ptr: usize, my_pos: Vec3) {
+unsafe fn steer_traffic(v: &mut NetVehicle, h: Handle, ptr: usize, my_pos: Vec3, dt: f32) {
     let age = v.target_time.elapsed().as_secs_f32().min(1.0);
     let (dx, dy) = dir_from_heading(v.heading);
     let dir = Vec3::new(dx, dy, 0.0);
@@ -3507,30 +3507,38 @@ unsafe fn steer_traffic(v: &mut NetVehicle, h: Handle, ptr: usize, my_pos: Vec3)
         fwd2 = dir;
     }
     let fwd2 = fwd2.normalized();
-    // Velocity: path speed plus a pull toward the server position (horizontal only;
-    // gravity and suspension keep their own vertical motion).
-    let mut pull = Vec3::new(goal.x - cur.x, goal.y - cur.y, 0.0) * 1.5;
-    let l = pull.length_2d();
-    if l > 8.0 {
-        pull = pull * (8.0 / l);
-    }
-    let vz = game::velocity(ptr).z;
-    let hv = fwd2 * v.speed + pull;
-    game::set_velocity(ptr, Vec3::new(hv.x, hv.y, vz));
     // Turn toward the road smoothly, keeping the car's own pitch/roll.
     let (_, cf, cu) = game::rotation(ptr);
     let cf2 = Vec3::new(cf.x, cf.y, 0.0).normalized();
-    let blend = (cf2 + (fwd2 - cf2) * 0.2).normalized();
+    let turn = 1.0 - 0.8f32.powf(dt * 60.0); // the same at any frame rate
+    let blend = (cf2 + (fwd2 - cf2) * turn).normalized();
     let f = Vec3::new(blend.x, blend.y, cf.z).normalized();
     let r = f.cross(cu).normalized();
     let u = r.cross(f).normalized();
     game::set_rotation(ptr, r, f, u);
     game::set_turn_speed(ptr, Vec3::ZERO);
+    // Drive the way it's facing, faster or slower to keep up with the server.
+    // Any sideways speed and the tyres skid, the more so at high frame rates,
+    // as if the handbrake were on; so sideways error is eased out by shifting
+    // the car a little instead.
+    let off = Vec3::new(goal.x - cur.x, goal.y - cur.y, 0.0);
+    let along = off.x * blend.x + off.y * blend.y;
+    let mut speed = (v.speed + (along * 1.5).clamp(-8.0, 8.0)).max(0.0);
+    if v.speed < 0.3 && speed < 0.5 {
+        speed = 0.0; // stopped, near enough
+    }
+    let vz = game::velocity(ptr).z;
+    game::set_velocity(ptr, Vec3::new(blend.x * speed, blend.y * speed, vz));
+    let aside = off - blend * along;
+    let l = aside.length_2d();
+    if speed > 0.0 && l > 0.02 {
+        game::nudge(ptr, aside * ((l * 1.5).min(2.0) * dt / l).min(1.0));
+    }
     // Wheels and lights to match.
     let side = cf2.x * fwd2.y - cf2.y * fwd2.x;
     crate::mem::write::<f32>(ptr + game::VEH_STEER, (side * 1.5).clamp(-0.6, 0.6));
-    crate::mem::write::<f32>(ptr + game::VEH_GAS, if v.speed > 0.3 { 0.3 } else { 0.0 });
-    crate::mem::write::<f32>(ptr + game::VEH_BRAKE, if v.speed < 0.3 { 1.0 } else { 0.0 });
+    crate::mem::write::<f32>(ptr + game::VEH_GAS, if speed > 0.0 { 0.15 } else { 0.0 });
+    crate::mem::write::<f32>(ptr + game::VEH_BRAKE, if speed > 0.0 { 0.0 } else { 1.0 });
     game::set_drive_flags(ptr, false);
 }
 

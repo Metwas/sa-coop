@@ -17,6 +17,7 @@ pub struct ClientConfig {
     pub server: String,
     pub name: String,
     pub appearance: Appearance,
+    pub fps_limit: u32,
 }
 
 pub fn find_protons() -> Vec<PathBuf> {

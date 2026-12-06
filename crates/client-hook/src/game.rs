@@ -257,6 +257,14 @@ pub unsafe fn position(ent: usize) -> Vec3 {
     }
 }
 
+/// Shift it a little, without any physics.
+pub unsafe fn nudge(ent: usize, by: Vec3) {
+    let m = matrix(ent);
+    if m != 0 {
+        write_vec(m + MAT_POS, read_vec(m + MAT_POS) + by);
+    }
+}
+
 pub unsafe fn forward(ent: usize) -> Vec3 {
     let m = matrix(ent);
     if m != 0 { read_vec(m + MAT_FORWARD) } else { Vec3::new(0.0, 1.0, 0.0) }

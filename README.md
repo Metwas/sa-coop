@@ -149,6 +149,16 @@ The launcher's Vehicles tab shows every vehicle in 3D. Choose its colours, paint
 - Models that would crash the game (no collision data, missing wheels, wrong kind of vehicle) are refused. If one still causes crashes, untick it.
 - Only the look changes: handling, tuning parts and colours are the replaced vehicle's. Other players get it from the server (below).
 
+## Engine sounds
+
+Put `.wav` files in a vehicle mod's folder, or in `<game>/sa-coop/sounds/<vehicle>/` (e.g. `sounds/infernus/`) for a vehicle that isn't modded; or drop them on the Vehicles tab with the vehicle showing. Name them `idle`, `rev`, `accel`, `cruise` or `decel` (`sanchez_idle.wav` works too); anything missing stays standard. One file called `engine` does for all but `decel`. Sound packs laid out by bank number (`Bank_041/sound_001.wav`) are understood.
+
+They're picked up whenever you start the game from the launcher, and shared through the server like other mods. They work for cars and motorbikes. Keep them to a few seconds: the game has little room, so long or high-quality files are cut down.
+
+## Frame rate
+
+The launcher limits the game to 60 frames a second. Its physics goes wrong above that: cars skid as if their brakes were on. You can turn this off in Settings.
+
 ## Sharing mods through the server
 
 When you join a server, the launcher sends it your custom vehicles and skins and fetches everyone else's before the game starts. They're kept in `<game>/sa-coop/shared/`. If someone shares a new one while you're playing, a chat message says so; restart the game to see it.

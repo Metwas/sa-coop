@@ -356,6 +356,7 @@ impl App {
             server: addr.clone(),
             name: self.settings.player_name.clone(),
             appearance: self.settings.appearance.clone(),
+            fps_limit: if self.settings.limit_fps { 60 } else { 0 },
         };
         let settings = self.settings.clone();
         let tx = self.tx.clone();
@@ -781,6 +782,9 @@ impl App {
             }
         });
         ui.add_space(8.0);
+        if ui.checkbox(&mut self.settings.limit_fps, "Limit the game to 60 frames a second (faster breaks its car physics)").changed() {
+            self.settings.save();
+        }
         if ui.checkbox(&mut self.settings.share_mods, "Share custom vehicles and skins with other players when joining a server").changed() {
             self.settings.save();
         }
@@ -818,14 +822,14 @@ fn swap_mods(s: &Settings, addr: &str, say: &dyn Fn(String)) -> Option<String> {
     use gamedata::shared;
     let game = GameInstall::new(&s.game_dir);
     let vehicles = game.vehicles().ok()?;
-    let had = shared::load(&game.root);
     let outcome = if s.share_mods {
         say("Checking the server for custom vehicles and skins...".into());
         shared::sync(&game.root, &vehicles, addr, &s.mods_id, &s.player_name, say)
     } else {
         shared::forget(&game.root).map(|_| Default::default()).map_err(|e| e.to_string())
     };
-    let rebuilt = if shared::load(&game.root) == had { Ok(()) } else { shared::rebuild(&game.root, &vehicles) };
+    // also picks up whatever's been put in the folders by hand
+    let rebuilt = shared::rebuild(&game.root, &vehicles);
     match (outcome, rebuilt) {
         (_, Err(e)) => Some(format!("Couldn't install the server's mods: {e}.")),
         (Err(e), _) => Some(format!("Mods weren't shared: {e}.")),

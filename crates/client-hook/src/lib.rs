@@ -12,6 +12,7 @@ mod mem;
 mod net;
 mod powers;
 mod menu;
+mod sounds;
 mod sync;
 mod vehicle_mods;
 mod wheels;
@@ -22,6 +23,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxA, MB_ICONWARNING};
 
@@ -30,6 +32,13 @@ struct ClientConfig {
     server: String,
     name: String,
     appearance: Appearance,
+    /// frames a second at most; 0: no limit
+    #[serde(default = "default_fps")]
+    fps_limit: u32,
+}
+
+fn default_fps() -> u32 {
+    60
 }
 
 static ORIG_GAME_PROCESS: AtomicUsize = AtomicUsize::new(0);
@@ -106,8 +115,51 @@ static SYNC: Mutex<Option<sync::Sync>> = Mutex::new(None);
 static FRAMES: AtomicUsize = AtomicUsize::new(0);
 static PAD_CALLS: AtomicUsize = AtomicUsize::new(0);
 
+static FPS_LIMIT: AtomicUsize = AtomicUsize::new(0);
+
+/// The game's physics is made for 30 frames a second and goes wrong well above
+/// 60: grip is worked out per frame, so cars skid as if the brakes were on.
+fn limit_frame_rate() {
+    static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
+    let limit = FPS_LIMIT.load(Ordering::Relaxed);
+    if limit == 0 {
+        return;
+    }
+    let step = Duration::from_secs_f64(1.0 / limit.clamp(25, 1000) as f64);
+    let Ok(mut next) = NEXT.try_lock() else { return };
+    let now = Instant::now();
+    let due = next.unwrap_or(now);
+    if due > now + step * 2 || due + step < now {
+        *next = Some(now + step); // first frame, or running slow
+        return;
+    }
+    // sleeping can overrun, so wait out the last bit awake
+    while let Some(left) = due.checked_duration_since(Instant::now()).filter(|l| !l.is_zero()) {
+        if left > Duration::from_millis(3) {
+            std::thread::sleep(left - Duration::from_millis(2));
+        } else {
+            std::thread::yield_now();
+        }
+    }
+    *next = Some(due + step);
+}
+
+/// Note the frame rate now and then, for the log.
+fn log_frame_rate(n: usize) {
+    static SINCE: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
+    let Ok(mut s) = SINCE.try_lock() else { return };
+    let (t, from) = *s.get_or_insert((Instant::now(), n));
+    let secs = t.elapsed().as_secs_f32();
+    if secs > 60.0 {
+        crate::log!("{:.0} frames a second", (n - from) as f32 / secs);
+        *s = Some((Instant::now(), n));
+    }
+}
+
 extern "C" fn hk_game_process() {
+    limit_frame_rate();
     let n = FRAMES.fetch_add(1, Ordering::Relaxed);
+    log_frame_rate(n);
     if n == 0 || n == 100 || n == 1000 {
         crate::log!("frame {n} (pad hook calls so far: {})", PAD_CALLS.load(Ordering::Relaxed));
     }
@@ -212,7 +264,12 @@ fn init(hinst: *mut c_void) {
         }
     }
 
+    FPS_LIMIT.store(cfg.fps_limit as usize, Ordering::Relaxed);
+    crate::log!("frame limit: {}", cfg.fps_limit);
     vehicle_mods::install(&dir.join("vehicles.img"));
+    if let Some(root) = dir.parent() {
+        sounds::install(root);
+    }
 
     let net = net::start(cfg.server.clone(), cfg.name.clone(), cfg.appearance.clone());
     *SYNC.lock().unwrap() = Some(sync::Sync::new(net, cfg.appearance, dir.parent().map(|p| p.to_path_buf()).unwrap_or_default()));

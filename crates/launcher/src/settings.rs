@@ -17,6 +17,8 @@ pub struct Settings {
     pub host: ServerConfig,
     /// swap custom vehicles and skins with other players through the server
     pub share_mods: bool,
+    /// hold the game to 60 frames a second
+    pub limit_fps: bool,
     /// tells the server which mods are ours
     pub mods_id: String,
 }
@@ -38,6 +40,7 @@ impl Default for Settings {
             last_server: String::new(),
             host: ServerConfig::default(),
             share_mods: true,
+            limit_fps: true,
             mods_id: random_id(),
         }
     }
