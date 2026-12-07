@@ -130,6 +130,22 @@ pub const PLAYER_PED: usize = 0x00B7_CD98;
 pub const PED_POOL: usize = 0x00B7_4490;
 pub const VEHICLE_POOL: usize = 0x00B7_4494;
 /// CPad::Pads[0]
+/// CPad's keyboard: what the window last heard, and what the game's acting on.
+const KEYS_HEARD: usize = 0x00B7_2CB0;
+const KEYS_NOW: usize = 0x00B7_3190;
+/// up, down, left, right, enter (two of them), backspace
+const MENU_KEYS: [usize; 7] = [0x226, 0x228, 0x22A, 0x22C, 0x23C, 0x25A, 0x254];
+
+pub unsafe fn menu_keys_down() -> bool {
+    MENU_KEYS.iter().any(|k| read::<i16>(KEYS_HEARD + k) != 0)
+}
+
+pub unsafe fn hide_menu_keys() {
+    for k in MENU_KEYS {
+        write::<i16>(KEYS_NOW + k, 0);
+    }
+}
+
 pub const PAD0: usize = 0x00B7_3458;
 pub const TIMER_USER_PAUSE: usize = 0x00B7_CB48;
 pub const TIMER_CODE_PAUSE: usize = 0x00B7_CB49;

@@ -121,6 +121,8 @@ extern "C" fn hk_cd_stream_sync(channel: i32) -> i32 {
 /// Set by the sync each frame: swallow the native enter-vehicle button.
 pub static SWALLOW_ENTER: AtomicBool = AtomicBool::new(false);
 pub static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+/// typing: the player stays still
+pub static CHAT_OPEN: AtomicBool = AtomicBool::new(false);
 static SYNC: Mutex<Option<sync::Sync>> = Mutex::new(None);
 static FRAMES: AtomicUsize = AtomicUsize::new(0);
 static PAD_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -197,11 +199,23 @@ extern "C" fn hk_update_pads() {
         crate::log!("UpdatePads hook: first call");
     }
     unsafe {
+        // the menu has its own keys; the rest still play the game
+        static HIDING: AtomicBool = AtomicBool::new(false);
+        let open = MENU_OPEN.load(Ordering::Relaxed);
+        // (and one that closed it isn't the game's until it's let go)
+        let hide = open || HIDING.load(Ordering::Relaxed) && game::menu_keys_down();
+        HIDING.store(hide, Ordering::Relaxed);
+        if hide {
+            game::hide_menu_keys();
+        }
         d.disable();
         let f: extern "C" fn() = std::mem::transmute(d.addr);
         f();
         d.enable();
-        if MENU_OPEN.load(Ordering::Relaxed) {
+        if hide {
+            game::hide_menu_keys();
+        }
+        if CHAT_OPEN.load(Ordering::Relaxed) {
             game::freeze_player_input();
         } else if SWALLOW_ENTER.load(Ordering::Relaxed) {
             game::swallow_enter_button();

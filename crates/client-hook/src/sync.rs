@@ -387,6 +387,7 @@ impl Sync {
         let incoming = self.net.drain();
         if !in_world {
             crate::MENU_OPEN.store(false, Ordering::Relaxed);
+            crate::CHAT_OPEN.store(false, Ordering::Relaxed);
             // Keep reliable events for later; drop stale high-rate state.
             self.deferred.extend(incoming.into_iter().filter(|m| !is_state_msg(m)));
             crate::SWALLOW_ENTER.store(false, Ordering::Relaxed);
@@ -454,7 +455,7 @@ impl Sync {
         {
             let dt = self.power_time.elapsed().as_secs_f32().min(0.1);
             self.power_time = Instant::now();
-            let t = self.powers.tick(pchar, me_ptr, in_car, self.menu.open, self.menu.god, dt);
+            let t = self.powers.tick(pchar, me_ptr, in_car, self.chat.is_some(), self.menu.god, dt);
             if let Some((from, to, charge)) = t.blast {
                 self.net.send(ClientMsg::PowerBlast { from, to, charge }, true);
             }
@@ -464,9 +465,9 @@ impl Sync {
             self.powers.update_blasts(dt);
         }
         stage!("local done");
-        if !in_car && !self.menu.open {
+        if !in_car && self.chat.is_none() {
             self.update_f_key(me_ptr);
-        } else if self.menu.open {
+        } else if self.chat.is_some() {
             self.f_since = None;
         }
         let my_pos = unsafe { game::position(me_ptr) };
@@ -690,7 +691,8 @@ impl Sync {
             }
         }
         let action = self.menu.tick(&key_down);
-        crate::MENU_OPEN.store(self.menu.open || self.chat.is_some(), Ordering::Relaxed);
+        crate::MENU_OPEN.store(self.menu.open, Ordering::Relaxed);
+        crate::CHAT_OPEN.store(self.chat.is_some(), Ordering::Relaxed);
         if let Some(a) = action {
             crate::log!("menu: {a:?}");
             self.run_menu_action(a, pchar, me, car);
