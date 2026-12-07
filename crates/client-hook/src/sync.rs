@@ -229,6 +229,9 @@ pub struct Sync {
     was_in_world: bool,
     stage_logs: u32,
     menu: crate::menu::Menu,
+    /// when it was last up
+    menu_seen: Option<std::time::Instant>,
+    menu_anim: crate::hud::Anim,
     last_purge: Instant,
     /// local player is CJ, on foot: we can build clothed CJ models this frame
     can_build_cj: bool,
@@ -325,6 +328,8 @@ impl Sync {
             was_in_world: false,
             stage_logs: 0,
             menu: crate::menu::Menu::new(&peds, &clothes, &skin_names),
+            menu_seen: None,
+            menu_anim: crate::hud::Anim::new(),
             powers: crate::powers::Powers::new(),
             garage: load_garage(),
             garage_fresh: false,
@@ -691,11 +696,18 @@ impl Sync {
             self.run_menu_action(a, pchar, me, car);
         }
         if self.menu.open {
-            game::help_box(&self.menu.render());
-        } else if self.menu.needs_clear {
-            self.menu.needs_clear = false;
-            game::clear_help();
+            self.menu_seen = Some(std::time::Instant::now());
+        } else {
+            self.menu_seen = None;
         }
+    }
+
+    /// Called while the game draws its HUD.
+    pub fn draw_menu(&mut self) {
+        // (not over a pause or loading screen, when it isn't being updated)
+        let live = self.menu_seen.is_some_and(|t| t.elapsed().as_millis() < 500);
+        let view = live.then(|| self.menu.view());
+        unsafe { self.menu_anim.draw(view) };
     }
 
     fn run_menu_action(&mut self, a: crate::menu::Action, pchar: Handle, me: usize, car: Option<Handle>) {

@@ -155,6 +155,12 @@ Put `.wav` files in a vehicle mod's folder, or in `<game>/sa-coop/sounds/<vehicl
 
 They're picked up whenever you start the game from the launcher, and shared through the server like other mods. They work for cars and motorbikes. Keep them to a few seconds: the game has little room, so long or high-quality files are cut down.
 
+## Handling
+
+Vehicles tab, pick a vehicle, **Handling**. Start from a preset or move the sliders (the tick is the standard value), then Save. It works straight away, even in a running game; weight changes need a fresh vehicle.
+
+To use someone else's: **Upload file** (a handling.cfg, or a .txt with handling lines in it), drop it on the window, or paste the line. Handling that comes in a vehicle mod's folder or archive is used too. Yours is saved in `<game>/sa-coop/handling/` and shared through the server; where both players have changed the same vehicle, each keeps their own. The game's own handling.cfg is never changed.
+
 ## Frame rate
 
 The launcher limits the game to 60 frames a second. Its physics goes wrong above that: cars skid as if their brakes were on. You can turn this off in Settings.

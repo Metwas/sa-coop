@@ -5,6 +5,7 @@ mod launch;
 mod settings;
 mod status;
 mod theme;
+mod handling;
 mod vehicles;
 mod viewer;
 
@@ -127,10 +128,10 @@ impl App {
         let mut app = App {
             logo: None,
             viewer: viewer::Viewer::new(),
-            vehicles: vehicles::VehiclesTab::new(),
+            vehicles: vehicles::VehiclesTab::new(std::env::args().any(|a| a == "--handling")),
             tab: match std::env::args().nth(1).as_deref() {
                 Some("--character") => Tab::Character,
-                Some("--vehicles") => Tab::Vehicles,
+                Some("--vehicles" | "--handling") => Tab::Vehicles,
                 _ => Tab::Play,
             },
             settings,

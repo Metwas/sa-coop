@@ -1,13 +1,14 @@
 //! The Vehicles tab: every vehicle in 3D, paint and tuning, the garage, and
 //! custom vehicle mods.
 
+use crate::handling::{chip, Did, Editor};
 use crate::theme;
 use crate::viewer::Turntable;
 use eframe::egui::{self, Color32, RichText};
 use gamedata::model::vehicle::{self, Showroom, Vehicle};
 use gamedata::model::{Picture, View};
 use gamedata::vehicle_mods::{self, VehicleMod};
-use gamedata::sounds;
+use gamedata::{handling, sounds};
 use gamedata::{CarColours, GameInstall, TuningData, VehicleModel};
 use protocol::{SavedVehicle, Tuning};
 use std::collections::HashMap;
@@ -73,6 +74,9 @@ pub struct VehiclesTab {
     /// what's in the sound folder: folder, when looked, (sound, file)
     sounds: Option<(PathBuf, std::time::Instant, Vec<(&'static str, String)>)>,
     turntable: Turntable,
+    /// the handling page, rather than looks
+    driving: bool,
+    editor: Editor,
 }
 
 impl Loaded {
@@ -169,7 +173,7 @@ fn edit_garage(root: &Path, change: impl FnOnce(&mut Vec<SavedVehicle>)) -> Resu
 }
 
 impl VehiclesTab {
-    pub fn new() -> Self {
+    pub fn new(driving: bool) -> Self {
         VehiclesTab {
             loaded: None,
             filter: String::new(),
@@ -187,6 +191,8 @@ impl VehiclesTab {
             message: None,
             sounds: None,
             turntable: Turntable::new(View { yaw: 0.6, pitch: 0.2, zoom: 1.0 }, false),
+            driving,
+            editor: Editor::default(),
         }
     }
 
@@ -196,6 +202,7 @@ impl VehiclesTab {
             l.mods = vehicle_mods::scan(&l.root, &l.list);
             self.shown = None;
         }
+        self.editor.reload();
     }
 
     /// Pick up cars saved in the game.
@@ -221,7 +228,7 @@ impl VehiclesTab {
         self.show_pick();
         egui::Panel::left("vehicle_list").default_size(230.0).resizable(true).show(ui, |ui| self.ui_list(ui));
         egui::Panel::right("vehicle_options").default_size(300.0).min_size(260.0).resizable(true).show(ui, |ui| {
-            egui::Panel::bottom("vehicle_save").show(ui, |ui| self.ui_save(ui));
+            egui::Panel::bottom("vehicle_save").show(ui, |ui| if self.driving { self.ui_save_handling(ui) } else { self.ui_save(ui) });
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.ui_options(ui));
         });
         egui::CentralPanel::default().show(ui, |ui| {
@@ -376,6 +383,53 @@ impl VehiclesTab {
         ok
     }
 
+    fn ui_handling(&mut self, ui: &mut egui::Ui, target: Option<&VehicleModel>) {
+        let (Some(l), Some(v)) = (&self.loaded, target) else {
+            ui.weak("Choose which vehicle it replaces first.");
+            return;
+        };
+        self.editor.show(&l.root, &v.handling, |stock| handling::all(&l.root, stock, &l.mods, &l.list));
+        let twins: Vec<String> = l.list.iter().filter(|o| o.id != v.id && o.handling.eq_ignore_ascii_case(&v.handling)).map(|o| l.title(o)).collect();
+        let did = self.editor.ui(ui, &twins);
+        self.handling_done(did);
+        ui.add_space(8.0);
+    }
+
+    fn ui_save_handling(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        match &self.message {
+            Some(Ok(t)) => drop(ui.colored_label(theme::GOOD, t)),
+            Some(Err(t)) => drop(ui.colored_label(theme::BAD, t)),
+            None => drop(ui.weak("Works straight away, even while you're playing.")),
+        }
+        let did = match self.loaded.as_ref().and_then(|l| l.target(&self.pick)) {
+            Some(_) => self.editor.ui_save(ui),
+            None => Did::Nothing,
+        };
+        self.handling_done(did);
+        ui.add_space(6.0);
+    }
+
+    fn handling_done(&mut self, did: Did) {
+        let Some(l) = &self.loaded else { return };
+        let title = |id: &str| l.list.iter().find(|v| v.handling.eq_ignore_ascii_case(id)).map_or(id.to_string(), |v| l.title(v));
+        let done = match did {
+            Did::Nothing => return,
+            Did::Saved => Ok("Saved. Others get it when they next join.".to_string()),
+            Did::Removed => Ok("Your handling for it is gone.".to_string()),
+            Did::Imported(Ok(ids)) if ids.len() <= 3 => Ok(format!("New handling for {}", ids.iter().map(|i| title(i)).collect::<Vec<_>>().join(", "))),
+            Did::Imported(Ok(ids)) => Ok(format!("New handling for {} vehicles", ids.len())),
+            Did::Imported(Err(e)) => Err(format!("Not used: {e}")),
+        };
+        self.message = Some(done.and_then(|t| match handling::install(&l.root, &l.mods, &l.list) {
+            Ok(_) => {
+                self.editor.reload();
+                Ok(t)
+            }
+            Err(e) => Err(format!("Couldn't save it: {e}")),
+        }));
+    }
+
     /// Where the sounds of what's shown go.
     fn sound_folder(&self) -> Option<PathBuf> {
         let l = self.loaded.as_ref()?;
@@ -492,6 +546,20 @@ impl VehiclesTab {
                     self.pick = Pick::Mod(m);
                 }
             }
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            for (on, name) in [(false, "Look and sound"), (true, "Handling")] {
+                if chip(ui, self.driving == on, name).clicked() {
+                    self.driving = on;
+                    self.message = None;
+                }
+            }
+        });
+        ui.add_space(4.0);
+        if self.driving {
+            self.ui_handling(ui, target.as_ref());
+            return;
         }
         if let Pick::Mod(n) = self.pick.clone() {
             self.ui_mod(ui, &n);
@@ -776,6 +844,19 @@ impl VehiclesTab {
             self.rescan();
             if let Err(e) = copied {
                 self.message = Some(Err(format!("Couldn't copy the sounds: {e}")));
+            }
+            return;
+        }
+        // and so is handling
+        let cfg = |p: &PathBuf| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cfg") || e.eq_ignore_ascii_case("txt"));
+        if files.iter().all(cfg) {
+            if let Some(v) = l.target(&self.pick).or(l.list.first()) {
+                self.editor.show(&l.root, &v.handling, |stock| handling::all(&l.root, stock, &l.mods, &l.list));
+            }
+            self.driving = true;
+            for f in &files {
+                let did = Did::Imported(self.editor.import(f));
+                self.handling_done(did);
             }
             return;
         }

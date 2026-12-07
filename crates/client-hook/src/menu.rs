@@ -1,4 +1,4 @@
-//! In-game mod menu (F7). Drawn in the game's own help box; navigated with
+//! In-game mod menu (F7). Drawn by `hud`; navigated with
 //! arrow keys, Enter and Backspace. Produces `Action`s that `Sync` executes.
 
 use std::time::{Duration, Instant};
@@ -171,11 +171,40 @@ const VK_RETURN: i32 = 0x0D;
 const VK_BACK: i32 = 0x08;
 const KEYS: [i32; 7] = [VK_F7, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_BACK];
 
-/// Longest row (characters) that fits the help box without wrapping.
-const MAX_ROW: usize = 22;
+/// Visible rows.
+const WINDOW: usize = 12;
 
-/// Visible rows in the help box (it holds ~400 bytes).
-const WINDOW: usize = 8;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RowKind {
+    /// opens another page
+    Sub,
+    Action,
+    /// just text
+    Info,
+    Switch(bool),
+    /// one of several to choose from, or fitted or not
+    Tick(bool),
+    /// a car colour
+    Colour(u8, bool),
+}
+
+pub struct Row {
+    pub label: String,
+    pub kind: RowKind,
+}
+
+/// What's on screen.
+pub struct View {
+    pub title: String,
+    /// the pages above it
+    pub crumbs: String,
+    pub rows: Vec<Row>,
+    /// which of them all the first row is
+    pub first: usize,
+    pub count: usize,
+    pub cursor: usize,
+    pub status: Option<String>,
+}
 
 pub struct Menu {
     root: Vec<Item>,
@@ -188,8 +217,6 @@ pub struct Menu {
     prev: [bool; KEYS.len()],
     held_since: [Option<Instant>; KEYS.len()],
     last_repeat: Instant,
-    /// set when the help box must be cleared after closing
-    pub needs_clear: bool,
     status: Option<(String, Instant)>,
 }
 
@@ -205,7 +232,6 @@ impl Menu {
             prev: [false; KEYS.len()],
             held_since: [None; KEYS.len()],
             last_repeat: Instant::now(),
-            needs_clear: false,
             status: None,
         }
     }
@@ -254,18 +280,6 @@ impl Menu {
         l
     }
 
-    fn title(&self) -> String {
-        let mut l = &self.root;
-        let mut t = String::from("SA Co-op");
-        for &i in &self.stack {
-            t = l[i].label.clone();
-            if let Kind::Sub(items) = &l[i].kind {
-                l = items;
-            }
-        }
-        t
-    }
-
     pub fn notify(&mut self, s: impl Into<String>) {
         self.status = Some((s.into(), Instant::now()));
     }
@@ -299,9 +313,6 @@ impl Menu {
         let [f7, up, down, left, right, enter, back] = p;
         if f7 {
             self.open = !self.open;
-            if !self.open {
-                self.needs_clear = true;
-            }
             return None;
         }
         if !self.open {
@@ -319,7 +330,6 @@ impl Menu {
                 Some(i) => self.cursor = i,
                 None if back => {
                     self.open = false;
-                    self.needs_clear = true;
                 }
                 None => {}
             }
@@ -354,48 +364,35 @@ impl Menu {
         None
     }
 
-    /// Text for the help box (GXT tokens: ~n~ newline, ~y~/~w~/~g~ colours).
-    pub fn render(&self) -> String {
+    pub fn view(&self) -> View {
         let list = self.list();
-        let start = self.cursor.saturating_sub(WINDOW / 2).min(list.len().saturating_sub(WINDOW));
-        let mut title = clean(&self.title());
-        title.truncate(MAX_ROW - 8);
-        let mut s = format!("~g~{}~w~ ({}/{})", title, self.cursor + 1, list.len());
-        for (i, it) in list.iter().enumerate().skip(start).take(WINDOW) {
-            let mut label = clean(&it.label);
-            if matches!(it.kind, Kind::ToggleGod) {
-                label.push_str(if self.god { " [ON]" } else { " [OFF]" });
-            }
-            if matches!(it.kind, Kind::TogglePowers) {
-                label.push_str(if self.powers { " [ON]" } else { " [OFF]" });
-            }
-            if matches!(it.kind, Kind::Sub(_)) {
-                label.push_str(" >");
-            }
-            // The help box wraps long lines, and too many wrapped lines overflow the
-            // game's text layout (crash). Keep every row on one line.
-            label.truncate(MAX_ROW);
-            if i == self.cursor {
-                s.push_str(&format!("~n~~y~> {label}~w~"));
-            } else {
-                s.push_str(&format!("~n~  {label}"));
+        let first = self.cursor.saturating_sub(WINDOW / 2).min(list.len().saturating_sub(WINDOW));
+        let rows = list.iter().skip(first).take(WINDOW).map(|it| {
+            let ticked = it.label.strip_prefix("[x] ").map(|l| (true, l)).or(it.label.strip_prefix("[ ] ").map(|l| (false, l)));
+            let kind = match (&it.kind, ticked) {
+                (Kind::Sub(_), _) => RowKind::Sub,
+                (Kind::ToggleGod, _) => RowKind::Switch(self.god),
+                (Kind::TogglePowers, _) => RowKind::Switch(self.powers),
+                (Kind::Act(Action::BulletproofTyres(_) | Action::CarArmour(_)), Some((on, _))) => RowKind::Switch(on),
+                (Kind::Act(Action::Colour { index, .. } | Action::WheelColour(Some(index))), Some((on, _))) => RowKind::Colour(*index, on),
+                (_, Some((on, _))) => RowKind::Tick(on),
+                (Kind::Act(Action::Noop), _) => RowKind::Info,
+                _ => RowKind::Action,
+            };
+            Row { label: ticked.map_or(it.label.as_str(), |t| t.1).trim_matches(['-', ' ']).to_string(), kind }
+        });
+        let status = self.status.as_ref().filter(|(_, at)| at.elapsed() < Duration::from_secs(3)).map(|s| s.0.clone());
+        let mut path = vec!["SA CO-OP".to_string()];
+        let mut l = &self.root;
+        for &i in &self.stack {
+            path.push(l[i].label.clone());
+            if let Kind::Sub(items) = &l[i].kind {
+                l = items;
             }
         }
-        match &self.status {
-            Some((t, at)) if at.elapsed() < Duration::from_secs(3) => {
-                let mut t = clean(t);
-                t.truncate(MAX_ROW);
-                s.push_str(&format!("~n~~g~{t}"))
-            }
-            _ => s.push_str("~n~~w~Enter/Bksp, F7 close"),
-        }
-        s
+        let title = if path.len() > 1 { path.pop().unwrap_or_default() } else { "Mod menu".to_string() };
+        View { title, crumbs: path.join("  /  "), rows: rows.collect(), first, count: list.len(), cursor: self.cursor, status }
     }
-}
-
-/// Help-box text cannot contain '~' (token marker) or non-ASCII.
-fn clean(s: &str) -> String {
-    s.chars().filter(|c| c.is_ascii() && *c != '~' && !c.is_ascii_control()).collect()
 }
 
 fn build(peds: &[(u16, String)], clothes: &[(u8, String, String, String)], skins: &[String]) -> Vec<Item> {
@@ -535,8 +532,8 @@ mod tests {
         press(&mut m, VK_DOWN); // Deagle
         let a = press(&mut m, VK_RETURN);
         assert!(matches!(a, Some(Action::Weapon { ty: 24, model: 348 })), "{a:?}");
-        let text = m.render();
-        assert!(text.len() < 400, "help box overflow: {}", text.len());
+        let v = m.view();
+        assert_eq!((v.title.as_str(), v.crumbs.as_str(), v.cursor), ("Pistols", "SA CO-OP  /  Weapons", 2));
         press(&mut m, VK_BACK);
         press(&mut m, VK_BACK);
         press(&mut m, VK_BACK);
@@ -555,7 +552,7 @@ mod tests {
             let n = m.list().len();
             for c in 0..n {
                 m.cursor = c;
-                assert!(m.render().len() < 400, "{}", m.render());
+                check(m);
                 match &m.list()[c].kind {
                     Kind::Sub(_) if depth < 4 => {
                         m.stack.push(c);
@@ -581,32 +578,27 @@ mod tests {
         // a page rebuilt for a different car never leaves the cursor dangling
         m.stack = vec![tune_idx, 3, 2];
         m.set_tuning(tuning_items(None));
-        assert!(m.render().len() < 400);
+        check(&m);
     }
 
-    fn strip_tokens(l: &str) -> String {
-        let mut out = String::new();
-        let mut in_tok = false;
-        for c in l.chars() {
-            if c == '~' {
-                in_tok = !in_tok;
-            } else if !in_tok {
-                out.push(c);
-            }
-        }
-        out
+    fn check(m: &Menu) {
+        let v = m.view();
+        assert!(!v.rows.is_empty() && v.rows.len() <= WINDOW && v.count >= v.rows.len());
+        assert!((v.first..v.first + v.rows.len()).contains(&v.cursor));
+        assert!(v.rows.iter().all(|r| !r.label.is_empty() && !r.label.starts_with('[')));
+        // fits the panel
+        assert!(v.title.len() <= 30 && v.rows.iter().all(|r| r.label.len() <= 36), "{}", v.title);
     }
 
     #[test]
-    fn every_page_fits_help_box() {
+    fn every_page_fits() {
         let peds: Vec<(u16, String)> = (1..300).map(|i| (i, format!("PEDMODELNAME{i}"))).collect();
         let m = Menu::new(&peds, &[], &["goku".to_string()]);
         fn walk(m: &mut Menu, depth: usize) {
             let n = m.list().len();
             for c in 0..n {
                 m.cursor = c;
-                assert!(m.render().len() < 400, "{}", m.render());
-                assert!(m.render().split("~n~").all(|l| strip_tokens(l).len() <= MAX_ROW + 2), "row too long: {}", m.render());
+                check(m);
                 if depth < 3 && matches!(m.list()[c].kind, Kind::Sub(_)) {
                     m.stack.push(c);
                     walk(m, depth + 1);

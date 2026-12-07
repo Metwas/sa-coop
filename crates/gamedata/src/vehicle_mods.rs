@@ -50,14 +50,14 @@ fn is(p: &Path, ext: &str) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }
 
-/// Models, textures and sounds under `dir`.
+/// Models, textures, sounds and handling under `dir`.
 fn files_in(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let (p, Ok(ty)) = (e.path(), e.file_type()) else { continue };
         if ty.is_dir() && depth > 0 {
             files_in(&p, depth - 1, out);
-        } else if ty.is_file() && (is(&p, "dff") || is(&p, "txd") || is(&p, "wav")) {
+        } else if ty.is_file() && ["dff", "txd", "wav", "cfg", "txt"].iter().any(|e| is(&p, e)) {
             out.push(p);
         }
     }
@@ -175,7 +175,7 @@ impl VehicleMod {
         }
     }
 
-    /// Where to put them. None: not ours to change, or it has no folder.
+    /// Where to put them (and its handling). None: not ours to change, or it has no folder.
     pub fn sound_folder(&self, root: &Path) -> Option<PathBuf> {
         let dir = self.dff.parent()?;
         (self.shared_by.is_none() && dir != root.join(DIR)).then(|| dir.to_path_buf())
@@ -197,6 +197,7 @@ impl VehicleMod {
 pub fn apply(root: &Path, mods: &[VehicleMod], vehicles: &[VehicleModel]) -> io::Result<usize> {
     let n = pack(root, mods, vehicles)?;
     crate::sounds::install(root, mods, vehicles)?;
+    crate::handling::install(root, mods, vehicles)?;
     Ok(n)
 }
 
@@ -239,7 +240,7 @@ pub fn add(root: &Path, dropped: &[PathBuf]) -> Result<String, String> {
     let mut loose = vec![];
     let mut added = vec![];
     for p in dropped {
-        if is(p, "dff") || is(p, "txd") || is(p, "wav") {
+        if is(p, "dff") || is(p, "txd") || is(p, "wav") || is(p, "cfg") || is(p, "txt") {
             loose.push(p.clone());
         } else if p.is_dir() {
             let mut files = vec![];
@@ -287,21 +288,21 @@ fn copy_in(root: &Path, name: &str, files: &[PathBuf]) -> Result<String, String>
     Ok(stem(&to))
 }
 
-/// Take just the models, textures and sounds out of an archive. Folder names inside it
+/// Take just the models, textures, sounds and handling out of an archive. Folder names inside it
 /// are ignored, so nothing can land outside `to`.
 fn unpack(archive: &Path, to: &Path) -> Result<(), String> {
     let archive = fs::canonicalize(archive).map_err(|e| e.to_string())?;
     let mut tries: Vec<Command> = vec![];
     let mut seven = Command::new("7z");
-    seven.args(["e", "-y", "-aou", "-r", "-p-"]).arg(format!("-o{}", to.display())).arg("--").arg(&archive).args(["*.dff", "*.txd", "*.wav", "*.DFF", "*.TXD", "*.WAV"]);
+    seven.args(["e", "-y", "-aou", "-r", "-p-"]).arg(format!("-o{}", to.display())).arg("--").arg(&archive).args(["*.dff", "*.txd", "*.wav", "*.cfg", "*.txt", "*.DFF", "*.TXD", "*.WAV", "*.CFG", "*.TXT"]);
     if is(&archive, "zip") {
         let mut c = Command::new("unzip");
-        c.args(["-q", "-o", "-j", "-C"]).arg(&archive).args(["*.dff", "*.txd", "*.wav", "-d"]).arg(to);
+        c.args(["-q", "-o", "-j", "-C"]).arg(&archive).args(["*.dff", "*.txd", "*.wav", "*.cfg", "*.txt", "-d"]).arg(to);
         tries.push(c);
     }
     if is(&archive, "rar") {
         let mut c = Command::new("unrar");
-        c.args(["e", "-y", "-inul", "-p-", "--"]).arg(&archive).args(["*.dff", "*.txd", "*.wav"]).arg(format!("{}/", to.display()));
+        c.args(["e", "-y", "-inul", "-p-", "--"]).arg(&archive).args(["*.dff", "*.txd", "*.wav", "*.cfg", "*.txt"]).arg(format!("{}/", to.display()));
         tries.push(c);
     }
     tries.push(seven);

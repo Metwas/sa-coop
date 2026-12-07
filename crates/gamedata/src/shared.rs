@@ -30,13 +30,16 @@ pub const MAX_MODS: usize = 60;
 /// Everything one server hands out.
 pub const MAX_TOTAL: u64 = 2 << 30;
 const SOUNDS: u8 = 11;
+const HANDLING: u8 = 12;
+const MAX_HANDLING: u32 = 512 * 1024;
 const MAX_MESSAGE: u32 = 4 << 20;
 /// How long the other end may go quiet.
 pub const PATIENCE: Duration = Duration::from_secs(20);
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ModFile {
-    /// 0: model, 1: textures, 2..=10: paint job 1..=9, 11: engine sounds
+    /// 0: model, 1: textures, 2..=10: paint job 1..=9, 11: engine sounds,
+    /// 12: handling, for any vehicles
     pub role: u8,
     pub size: u32,
     /// of the contents; 32 hex digits
@@ -121,6 +124,9 @@ impl Package {
     /// Not something a launcher would send: don't trust any of it.
     pub fn is_sane(&self) -> bool {
         let roles: HashSet<u8> = self.files.iter().map(|f| f.role).collect();
+        if roles.contains(&HANDLING) {
+            return self.name == "handling" && self.replaces.is_none() && self.files.len() == 1 && is_hash(&self.files[0].hash) && (1..=MAX_HANDLING).contains(&self.files[0].size);
+        }
         !self.name.is_empty()
             && clean_name(&self.name) == self.name
             && roles.len() == self.files.len()
@@ -145,6 +151,7 @@ impl Package {
             0 => "model.dff".to_string(),
             1 => "model.txd".to_string(),
             SOUNDS => "model.snd".to_string(),
+            HANDLING => "handling.cfg".to_string(),
             n => format!("model{}.txd", n - 1),
         })
     }
@@ -153,12 +160,15 @@ impl Package {
         self.files.iter().all(|f| self.path(root, f.role).metadata().is_ok_and(|m| m.len() == f.size as u64))
     }
 
-    /// (or it's only a sound)
+    /// (or it's only a sound, or handling)
     pub fn has_model(&self) -> bool {
         self.files.iter().any(|f| f.role == 0)
     }
     pub fn sounds(&self, root: &Path) -> PathBuf {
         self.path(root, SOUNDS)
+    }
+    pub fn handling(&self, root: &Path) -> Option<PathBuf> {
+        self.files.iter().any(|f| f.role == HANDLING).then(|| self.path(root, HANDLING))
     }
     pub fn dff(&self, root: &Path) -> PathBuf {
         self.path(root, 0)
@@ -179,7 +189,7 @@ pub fn load(root: &Path) -> Vec<Shared> {
 
 /// The skins among them.
 pub fn skins(root: &Path) -> Vec<skins::Skin> {
-    let list = load(root).into_iter().map(|s| s.package).filter(|p| p.replaces.is_none());
+    let list = load(root).into_iter().map(|s| s.package).filter(|p| p.replaces.is_none() && p.has_model());
     list.filter(|p| readable(&p.dff(root), &p.txd(root))).map(|p| skins::Skin { name: p.name.clone(), dff: p.dff(root), txd: p.txd(root) }).collect()
 }
 
@@ -191,7 +201,11 @@ fn readable(dff: &Path, txd: &Path) -> bool {
 /// This player's own mods, and where each file is.
 fn mine(root: &Path, vehicles: &[VehicleModel]) -> Vec<(Package, Vec<PathBuf>)> {
     let mut found: Vec<(String, Option<String>, Vec<(u8, PathBuf)>)> = vec![];
-    for m in vehicle_mods::scan(root, vehicles).into_iter().filter(|m| m.usable() && m.shared_by.is_none()) {
+    let mods = vehicle_mods::scan(root, vehicles);
+    if let Some(f) = crate::handling::to_share(root, &mods, vehicles).and_then(|t| outbox(root, "handling", t.as_bytes())) {
+        found.push(("handling".into(), None, vec![(HANDLING, f)]));
+    }
+    for m in mods.into_iter().filter(|m| m.usable() && m.shared_by.is_none()) {
         let mut files = vec![(0, m.dff.clone()), (1, m.txd.clone())];
         files.extend(m.paintjobs().into_iter().map(|(n, p)| (n + 2, p.to_path_buf())));
         if let Some(f) = sound_file(root, &m.name, &m.wavs(root)) {
@@ -228,7 +242,10 @@ fn mine(root: &Path, vehicles: &[VehicleModel]) -> Vec<(Package, Vec<PathBuf>)> 
 
 /// A mod's sounds, made ready to send.
 fn sound_file(root: &Path, name: &str, wavs: &[PathBuf]) -> Option<PathBuf> {
-    let d = crate::sounds::to_share(root, wavs)?;
+    outbox(root, name, &crate::sounds::to_share(root, wavs)?)
+}
+
+fn outbox(root: &Path, name: &str, d: &[u8]) -> Option<PathBuf> {
     let dir = root.join("sa-coop/outbox");
     let file = dir.join(hash(name.as_bytes()));
     fs::create_dir_all(&dir).and_then(|_| fs::write(&file, d)).ok()?;
@@ -386,6 +403,10 @@ mod tests {
         assert!(Package { files: vec![f(0), f(1), f(2)], replaces: Some("elegy".into()), ..good.clone() }.is_sane());
         assert!(!Package { files: vec![f(11)], ..good.clone() }.is_sane());
         assert!(Package { files: vec![f(11)], replaces: Some("elegy".into()), ..good.clone() }.is_sane());
+        let handling = Package { name: "handling".into(), files: vec![f(12)], ..good.clone() };
+        assert!(handling.is_sane());
+        assert!(!Package { files: vec![f(12), f(0), f(1)], ..handling.clone() }.is_sane());
+        assert!(!Package { name: "x".into(), ..handling }.is_sane());
         assert!(!Package { replaces: Some("../x".into()), ..good.clone() }.is_sane());
         assert!(!Package { name: "a\tb".into(), ..good.clone() }.is_sane());
         let mut bad = good.clone();

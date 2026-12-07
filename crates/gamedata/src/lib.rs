@@ -4,6 +4,7 @@
 
 pub mod model;
 pub mod shared;
+pub mod handling;
 pub mod skins;
 pub mod sounds;
 pub mod vehicle_mods;
@@ -34,6 +35,9 @@ pub struct VehicleModel {
     /// texture archive
     #[serde(default)]
     pub txd: String,
+    /// its name in handling.cfg
+    #[serde(default)]
+    pub handling: String,
     /// key of its shown name in the game's text
     #[serde(default)]
     pub title_key: String,
@@ -132,6 +136,7 @@ pub fn parse_vehicles(text: &str) -> Vec<VehicleModel> {
                 name: f.get(1)?.to_string(),
                 txd: text(2),
                 kind: text(3),
+                handling: text(4),
                 title_key: text(5),
                 wheel_size: size(12).unwrap_or(0.7),
                 rear_wheel_ratio: size(12).zip(size(13)).map_or(1.0, |(front, rear)| rear / front),

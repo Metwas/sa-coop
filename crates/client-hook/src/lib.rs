@@ -7,6 +7,9 @@
 
 mod crash;
 mod game;
+mod handling;
+mod hud;
+mod intro;
 mod log;
 mod mem;
 mod net;
@@ -59,6 +62,13 @@ unsafe fn c_str(p: usize) -> String {
 extern "C" fn hk_open_file(name: *const std::ffi::c_char, mode: *const std::ffi::c_char) -> *mut c_void {
     unsafe {
         let fopen: extern "C" fn(*const std::ffi::c_char, *const std::ffi::c_char) -> *mut c_void = std::mem::transmute(game::CRT_FOPEN);
+        if let Some(ours) = handling::instead(&c_str(name as usize)) {
+            let f = fopen(ours, mode);
+            if !f.is_null() {
+                crate::log!("custom handling in use");
+                return f;
+            }
+        }
         let f = fopen(name, mode);
         if !f.is_null() {
             return f;
@@ -163,6 +173,7 @@ extern "C" fn hk_game_process() {
     if n == 0 || n == 100 || n == 1000 {
         crate::log!("frame {n} (pad hook calls so far: {})", PAD_CALLS.load(Ordering::Relaxed));
     }
+    handling::watch();
     let r = std::panic::catch_unwind(|| {
         if let Ok(mut g) = SYNC.try_lock() {
             if let Some(s) = g.as_mut() {
@@ -266,6 +277,9 @@ fn init(hinst: *mut c_void) {
 
     FPS_LIMIT.store(cfg.fps_limit as usize, Ordering::Relaxed);
     crate::log!("frame limit: {}", cfg.fps_limit);
+    intro::skip();
+    hud::install();
+    handling::install(dir.join("handling.cfg"));
     vehicle_mods::install(&dir.join("vehicles.img"));
     if let Some(root) = dir.parent() {
         sounds::install(root);
