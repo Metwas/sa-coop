@@ -5,6 +5,7 @@
 pub mod model;
 pub mod shared;
 pub mod handling;
+pub mod wheels;
 pub mod handling_sheet;
 pub mod mods;
 pub mod skins;
@@ -659,6 +660,9 @@ fn part_label(id: u16, name: &str) -> String {
     if let Some(n) = shop_name(id) {
         return n.to_string();
     }
+    if let Some(n) = wheels::label(id) {
+        return n;
+    }
     let t: Vec<&str> = name.split('_').collect();
     let style = if t.contains(&"a") {
         "Alien"
@@ -810,7 +814,7 @@ impl GameInstall {
         let ide = read_lossy(&self.data("maps/veh_mods/veh_mods.ide"))?;
         let carmods = read_lossy(&self.data("carmods.dat"))?;
         let carcols = read_lossy(&self.data("carcols.dat")).unwrap_or_default();
-        Ok(TuningData::parse(&ide, &carmods, &carcols))
+        Ok(TuningData::parse(&wheels::ide(&ide), &carmods, &carcols))
     }
 }
 
@@ -854,7 +858,7 @@ mod tuning_tests {
         let Some(root) = GameInstall::guess() else { return };
         let t = GameInstall::new(root).tuning().unwrap();
         assert!(t.parts.len() > 180, "{}", t.parts.len());
-        assert_eq!(t.wheels.len(), 17);
+        assert_eq!(t.wheels.len(), 17 + wheels::COUNT as usize);
         assert!(t.colours.len() >= 127, "{}", t.colours.len());
         assert_eq!(t.colours[3].1, "cherry red");
         let sultan = t.parts_for("sultan");

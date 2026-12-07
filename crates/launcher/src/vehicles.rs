@@ -278,6 +278,7 @@ impl VehiclesTab {
         self.turntable.redraw();
         let (Some(car), Some(l)) = (&mut self.vehicle, &mut self.loaded) else { return };
         car.colours = l.colours.rgb(self.paint);
+        car.wheel_fit = self.tuning.fit();
         car.wheel_colour = self.tuning.wheel_colour.map(|c| l.colours.rgb([c; 4])[0]);
         let target = l.target(&self.pick).cloned();
         let own = match &self.pick {
@@ -736,6 +737,22 @@ impl VehiclesTab {
                     ui.end_row();
                 }
             });
+            if matches!(v.kind.to_lowercase().as_str(), "car" | "mtruck" | "quad") {
+                let mut fit = t.fit();
+                for (value, (name, unit, lo, hi)) in fit.iter_mut().zip(protocol::WHEEL_FIT) {
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.label(name);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add(egui::DragValue::new(value).range(lo..=hi).custom_formatter(move |n, _| format!("{n:+.0}{unit}")));
+                        });
+                    });
+                    ui.spacing_mut().slider_width = ui.available_width() - 8.0;
+                    ui.add(egui::Slider::new(value, lo..=hi).show_value(false).trailing_fill(true));
+                }
+                t.set_fit(fit);
+                ui.add_space(4.0);
+            }
             ui.checkbox(&mut t.bulletproof_tyres, "Bulletproof tyres");
             ui.checkbox(&mut t.armour, "Armoured (bullet, fire and blast proof)");
         });

@@ -684,10 +684,7 @@ impl Server {
                 let colors = saved_colors.unwrap_or([rand::random::<u8>() % 127, rand::random::<u8>() % 127]);
                 let id = self.create_vehicle(model, colors, pos, heading);
                 if let Some(mut t) = tuning {
-                    t.parts.retain(|m| (1000..=1193).contains(m));
-                    t.parts.truncate(20);
-                    t.engine = t.engine.min(3);
-                    t.brakes = t.brakes.min(3);
+                    t.tidy();
                     if let Some(v) = self.vehicles.get_mut(&id) {
                         v.info.tuning = t.clone();
                     }
@@ -725,11 +722,7 @@ impl Server {
                 if v.info.driver != me && !v.info.passengers.contains(&me) {
                     return;
                 }
-                tuning.parts.retain(|m| (1000..=1193).contains(m));
-                tuning.parts.truncate(20);
-                tuning.engine = tuning.engine.min(3);
-                tuning.brakes = tuning.brakes.min(3);
-                tuning.wheel_colour = tuning.wheel_colour.filter(|c| *c < 128);
+                tuning.tidy();
                 v.info.colors = colors;
                 v.info.tuning = tuning.clone();
                 // A tuned car is someone's: keep it out of traffic clean-up.

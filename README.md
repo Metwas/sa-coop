@@ -149,6 +149,10 @@ The launcher's Vehicles tab shows every vehicle in 3D. Choose its colours, paint
 - Models that would crash the game (no collision data, missing wheels, wrong kind of vehicle) are refused. If one still causes crashes, untick it.
 - Only the look changes: handling, tuning parts and colours are the replaced vehicle's. Other players get it from the server (below).
 
+## Wheels
+
+21 detailed wheels of our own, next to the game's, in the Vehicles tab and the in-game menu (F7, Tune my vehicle, Wheels): mud terrain, beadlock and all-terrain (which grip off-road), and five-spoke, multi-spoke, mesh and deep dish, each in three rim sizes. **Wheel size**, **width** and **stance** work on any car's wheels; bigger ones lift it. They're for cars, not motorbikes, and everyone playing needs this version to see them. The models are made by `crates/gamedata/src/wheels.rs`.
+
 ## Engine sounds
 
 Put `.wav` files in a vehicle mod's folder, or in `<game>/sa-coop/sounds/<vehicle>/` (e.g. `sounds/infernus/`) for a vehicle that isn't modded; or drop them on the Vehicles tab with the vehicle showing. Name them `idle`, `rev`, `accel`, `cruise` or `decel` (`sanchez_idle.wav` works too); anything missing stays standard. One file called `engine` does for all but `decel`. Sound packs laid out by bank number (`Bank_041/sound_001.wav`) are understood.

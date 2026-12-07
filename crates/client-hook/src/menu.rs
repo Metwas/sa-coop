@@ -36,6 +36,8 @@ pub enum Action {
     Powers(bool),
     CustomSkin(String),
     WheelColour(Option<u8>),
+    /// which of protocol::WHEEL_FIT, and up, down or standard
+    WheelFit(usize, Option<bool>),
     GarageSave,
     GarageSpawn(usize),
     GarageDelete(usize),
@@ -107,6 +109,9 @@ pub fn garage_items(saved: &[(String, usize)], in_car: bool) -> Vec<Item> {
     out
 }
 
+/// Marks sliders that are for wheels, rather than handling.
+const WHEEL_FIT_GROUP: usize = 1000;
+
 pub const TUNING_LABEL: &str = "Tune my vehicle";
 
 /// What the tuning page shows for the current vehicle.
@@ -116,6 +121,8 @@ pub struct TuneView<'a> {
     pub parts: Vec<&'a gamedata::VehiclePart>,
     pub colours: &'a [(u8, String)],
     pub paintjobs: u8,
+    /// has wheels that can be resized
+    pub wheels: bool,
     pub tuning: &'a protocol::Tuning,
     pub colors: [u8; 2],
 }
@@ -138,7 +145,9 @@ pub fn tuning_items(v: Option<&TuneView>) -> Vec<Item> {
 
     // body parts, wheels, nitro, extras by category
     for &cat in gamedata::PART_CATEGORIES {
-        let parts: Vec<&&gamedata::VehiclePart> = v.parts.iter().filter(|p| p.category == cat).collect();
+        let mut parts: Vec<&&gamedata::VehiclePart> = v.parts.iter().filter(|p| p.category == cat).collect();
+        // ours first
+        parts.sort_by_key(|p| !gamedata::wheels::is_ours(p.id));
         if parts.is_empty() {
             continue;
         }
@@ -147,6 +156,14 @@ pub fn tuning_items(v: Option<&TuneView>) -> Vec<Item> {
         let installed = parts.iter().filter(|p| t.parts.contains(&p.id)).count();
         let label = if installed > 0 { format!("{cat} ({installed})") } else { cat.to_string() };
         out.push(Item { label, kind: Kind::Sub(items) });
+    }
+
+    if v.wheels {
+        let page = protocol::WHEEL_FIT.iter().zip(t.fit()).enumerate().map(|(i, ((name, unit, lo, hi), now))| {
+            let along = |x: i8| (x as f32 - *lo as f32) / (*hi as f32 - *lo as f32);
+            Item { label: name.to_string(), kind: Kind::Slide { at: along(now), usual: along(0), value: format!("{now:+}{unit}"), id: (WHEEL_FIT_GROUP, i) } }
+        });
+        out.push(sub("Wheel size & stance", page.collect()));
     }
 
     // paint
@@ -386,6 +403,9 @@ impl Menu {
             self.cursor = (self.cursor + 1) % n;
         }
         if let Some((g, i)) = self.slider().filter(|_| !back && (left || right || enter)) {
+            if g == WHEEL_FIT_GROUP {
+                return Some(Action::WheelFit(i, if enter { None } else { Some(right) }));
+            }
             return Some(Action::HandlingMove(g, i, if enter { None } else { Some(right) }));
         }
         if back || left {
@@ -610,7 +630,7 @@ mod tests {
         let Some(root) = gamedata::GameInstall::guess() else { return };
         let data = gamedata::GameInstall::new(root).tuning().unwrap();
         let tuning = protocol::Tuning { parts: vec![1010], ..Default::default() };
-        let view = TuneView { car_label: "sultan".into(), parts: data.parts_for("sultan"), colours: &data.colours, paintjobs: 3, tuning: &tuning, colors: [3, 1] };
+        let view = TuneView { car_label: "sultan".into(), parts: data.parts_for("sultan"), colours: &data.colours, paintjobs: 3, wheels: true, tuning: &tuning, colors: [3, 1] };
         let mut m = Menu::new(&[], &[], &[]);
         m.set_tuning(tuning_items(Some(&view)));
         fn walk(m: &mut Menu, depth: usize, actions: &mut usize) {

@@ -223,6 +223,10 @@ fn pack(root: &Path, mods: &[VehicleMod], vehicles: &[VehicleModel], others: &[c
             }
         }
     }
+    if root.join(crate::wheels::GAME_LIST).exists() {
+        files.push((format!("{}.txd", crate::wheels::TXD), crate::wheels::txd()));
+        files.extend(crate::wheels::ids().filter_map(|id| Some((format!("{}.dff", crate::wheels::name(id)), crate::wheels::dff(id)?))));
+    }
     let names: HashSet<String> = files.iter().map(|f| f.0.clone()).collect();
     for (name, f) in crate::mods::packed(others, &names) {
         files.push((name, fs::read(f)?));

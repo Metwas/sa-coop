@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ops::{Add, Mul, RangeInclusive, Sub};
 use std::time::{Duration, Instant};
 
-pub const PROTOCOL_VERSION: u32 = 14;
+pub const PROTOCOL_VERSION: u32 = 15;
 pub const DEFAULT_PORT: u16 = 7777;
 /// LAN discovery broadcasts a `Discover` to every port in this range.
 pub const DISCOVERY_PORTS: RangeInclusive<u16> = 7777..=7786;
@@ -273,6 +273,36 @@ pub struct Tuning {
     /// wheel colour (game palette index); None = stock wheels
     #[serde(default)]
     pub wheel_colour: Option<u8>,
+    /// wheels: per cent bigger and wider than standard, and centimetres further out
+    #[serde(default)]
+    pub wheel_size: i8,
+    #[serde(default)]
+    pub wheel_width: i8,
+    #[serde(default)]
+    pub wheel_out: i8,
+}
+
+/// Wheel settings: name, unit, least and most.
+pub const WHEEL_FIT: [(&str, &str, i8, i8); 3] = [("Wheel size", "%", -25, 60), ("Wheel width", "%", -35, 90), ("Wheel stance", " cm", -10, 25)];
+/// Wheels of our own, after the game's parts.
+pub const OWN_WHEELS: std::ops::RangeInclusive<u16> = 6600..=6620;
+
+impl Tuning {
+    pub fn fit(&self) -> [i8; 3] {
+        [self.wheel_size, self.wheel_width, self.wheel_out]
+    }
+    pub fn set_fit(&mut self, f: [i8; 3]) {
+        [self.wheel_size, self.wheel_width, self.wheel_out] = std::array::from_fn(|i| f[i].clamp(WHEEL_FIT[i].2, WHEEL_FIT[i].3));
+    }
+    /// Nothing that isn't a real setting.
+    pub fn tidy(&mut self) {
+        self.parts.retain(|m| (1000..=1193).contains(m) || OWN_WHEELS.contains(m));
+        self.parts.truncate(20);
+        self.engine = self.engine.min(3);
+        self.brakes = self.brakes.min(3);
+        self.wheel_colour = self.wheel_colour.filter(|c| *c < 128);
+        self.set_fit(self.fit());
+    }
 }
 
 /// A car saved in the player's garage (`<game>/sa-coop/garage.json`, shared by

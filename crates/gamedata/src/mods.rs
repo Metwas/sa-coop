@@ -239,6 +239,13 @@ pub fn install(root: &Path, mods: &[Mod]) -> io::Result<()> {
             s.plugins.extend(m.plugins.iter().filter_map(|p| windows_path(p, root)));
         }
     }
+    // our wheels, in the game's list of parts
+    const PARTS: &str = "data\\maps\\veh_mods\\veh_mods.ide";
+    let theirs = mods.iter().filter(|m| m.enabled).flat_map(|m| &m.loose).find(|l| l.0 == PARTS).map_or_else(|| root.join(crate::wheels::GAME_LIST), |l| l.1.clone());
+    if let Ok(d) = fs::read(theirs) {
+        write(&root.join("sa-coop/wheels.ide"), crate::wheels::ide(&String::from_utf8_lossy(&d)).as_bytes())?;
+        s.files.insert(PARTS.into(), "sa-coop\\wheels.ide".into());
+    }
     let file = root.join(SWAPS);
     if s == Swaps::default() {
         return match fs::remove_file(file) {

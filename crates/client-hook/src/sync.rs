@@ -187,6 +187,7 @@ pub struct Sync {
     profiles: Option<crate::profiles::Profiles>,
     profiles_shown: bool,
     game_root: std::path::PathBuf,
+    wheels_ready: bool,
     /// model -> its name in handling.cfg
     handling_ids: HashMap<u16, String>,
     stock_handling: gamedata::handling::All,
@@ -357,6 +358,7 @@ impl Sync {
             handling_ids: vehicle_list.iter().map(|v| (v.id, v.handling.to_ascii_uppercase())).collect(),
             stock_handling: gamedata::handling::stock(&install.root),
             game_root: install.root.clone(),
+            wheels_ready: false,
             handling: None,
             handling_dirty: None,
             handling_shown: false,
@@ -515,6 +517,19 @@ impl Sync {
         self.update_net_peds(my_pos);
         self.update_vehicles(my_pos, car);
         stage!("vehicles done");
+        if !self.wheels_ready {
+            self.wheels_ready = true;
+            crate::wheels::register();
+        }
+        crate::wheels::set_fits(
+            self.vehicles
+                .values()
+                .filter_map(|v| {
+                    let fit = crate::wheels::Fit { by: v.tuning.fit(), offroad: v.tuning.parts.iter().any(|p| gamedata::wheels::is_offroad(*p)) };
+                    Some((veh_valid(v.handle)?.1, fit)).filter(|f| f.1 != Default::default())
+                })
+                .collect(),
+        );
         // wheel colours for the render hook
         crate::wheels::set_tints(
             self.vehicles
@@ -728,7 +743,7 @@ impl Sync {
         crate::MENU_OPEN.store(self.menu.open, Ordering::Relaxed);
         crate::CHAT_OPEN.store(self.chat.is_some(), Ordering::Relaxed);
         if let Some(a) = action {
-            if !matches!(a, crate::menu::Action::HandlingMove(..)) {
+            if !matches!(a, crate::menu::Action::HandlingMove(..) | crate::menu::Action::WheelFit(..)) {
                 crate::log!("menu: {a:?}");
             }
             self.run_menu_action(a, pchar, me, car);
@@ -1106,7 +1121,7 @@ impl Sync {
                 { *self.net.current_appearance.lock().unwrap() = Some(self.appearance.clone()); self.net.send(ClientMsg::SetAppearance(self.appearance.clone()), true); }
                 self.menu.notify("Custom skin on");
             }
-            A::Part(_) | A::RemoveCategory(_) | A::Paintjob(_) | A::Colour { .. } | A::WheelColour(_) | A::RandomColours | A::Engine(_) | A::Brakes(_) | A::BulletproofTyres(_) | A::CarArmour(_) | A::TuneReset => {
+            A::Part(_) | A::RemoveCategory(_) | A::Paintjob(_) | A::Colour { .. } | A::WheelColour(_) | A::WheelFit(..) | A::RandomColours | A::Engine(_) | A::Brakes(_) | A::BulletproofTyres(_) | A::CarArmour(_) | A::TuneReset => {
                 self.tune_action(a, car);
             }
             A::Ped { model, bodyguard } => {
@@ -1754,6 +1769,7 @@ impl Sync {
                     parts: if takes_parts { self.tuning_data.parts_for(&name) } else { vec![] },
                     colours: &self.tuning_data.colours,
                     paintjobs: *jobs,
+                    wheels: matches!(kind.as_str(), "car" | "mtruck" | "quad"),
                     tuning,
                     colors: *colors,
                 };
@@ -1804,6 +1820,16 @@ impl Sync {
             A::WheelColour(c) => {
                 t.wheel_colour = c;
                 if c.is_some() { "Wheel colour changed".into() } else { "Stock wheels".into() }
+            }
+            A::WheelFit(i, way) => {
+                let mut f = t.fit();
+                let Some((name, unit, lo, hi)) = protocol::WHEEL_FIT.get(i) else { return };
+                f[i] = match way {
+                    Some(up) => f[i].saturating_add(if up { 1 } else { -1 }).clamp(*lo, *hi),
+                    None => 0,
+                };
+                t.set_fit(f);
+                format!("{name} {:+}{unit}", f[i])
             }
             A::RandomColours => {
                 let n = data.colours.len().max(2) as u32;
@@ -2581,7 +2607,7 @@ impl Sync {
     fn update_f_key(&mut self, me: usize) {
         if let Some((vid, _, since, _)) = self.entering {
             // a fresh F press while walking to the car cancels it
-            let down = key_down(VK_F) || key_down(VK_RETURN);
+            let down = key_down(VK_F) || key_down(VK_RETURN) && !self.menu.open; // (Enter's the menu's)
             if down && !self.f_latch && since.elapsed() > Duration::from_millis(600) {
                 crate::log!("enter cancelled");
                 Cmd::new(op::CLEAR_CHAR_TASKS).i(game::player_char()).run();
@@ -2599,7 +2625,7 @@ impl Sync {
             }
             self.pending_req = None;
         }
-        let down = key_down(VK_F) || key_down(VK_RETURN);
+        let down = key_down(VK_F) || key_down(VK_RETURN) && !self.menu.open; // (Enter's the menu's)
         match (down, self.f_since) {
             (true, None) => {
                 self.f_since = Some(Instant::now());
@@ -3626,9 +3652,9 @@ fn find_local_vehicle(model: u16, pos: Vec3, known: &HashMap<VehicleId, NetVehic
 /// Bring the local car in line with its replicated tuning. Non-blocking: if a
 /// part's model isn't streamed in yet it's requested and we try again next frame.
 unsafe fn apply_tuning(v: &mut NetVehicle, h: Handle, ptr: usize, data: &gamedata::TuningData) {
-    let want: Vec<u16> = v.tuning.parts.iter().flat_map(|&p| std::iter::once(p).chain(data.linked(p))).collect();
+    let want: Vec<u16> = v.tuning.parts.iter().flat_map(|&p| std::iter::once(p).chain(data.linked(p))).filter(|p| crate::wheels::available(*p)).collect();
     let (old_parts, old_t) = match &v.applied {
-        Some((ah, t, _)) if *ah == h => (t.parts.iter().flat_map(|&p| std::iter::once(p).chain(data.linked(p))).collect::<Vec<u16>>(), Some(t.clone())),
+        Some((ah, t, _)) if *ah == h => (t.parts.iter().flat_map(|&p| std::iter::once(p).chain(data.linked(p))).filter(|p| crate::wheels::available(*p)).collect::<Vec<u16>>(), Some(t.clone())),
         _ => (vec![], None),
     };
     let mut ready = true;

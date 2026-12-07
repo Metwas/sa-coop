@@ -307,7 +307,7 @@ fn tuning_reaches_others_and_late_joiners() {
     let car = LocalVehicle { model: 560, colors: [1, 1], pos: at + Vec3::new(4.0, 0.0, 0.0), heading: 0.0 };
     a.send(ClientMsg::EnterRequest { vehicle: VehicleRef::Local(car), hijack: false, max_passengers: 3 }, true);
     let ServerMsg::EnterGranted { vehicle: vid, .. } = a.wait(|m| matches!(m, ServerMsg::EnterGranted { .. }), "granted") else { unreachable!() };
-    let tuning = Tuning { parts: vec![1010, 1079, 1087], paintjob: None, engine: 3, brakes: 2, bulletproof_tyres: true, armour: false, wheel_colour: Some(6) };
+    let tuning = Tuning { parts: vec![1010, 6603, 1087], engine: 3, brakes: 2, bulletproof_tyres: true, wheel_colour: Some(6), wheel_size: 30, wheel_out: -4, ..Default::default() };
     // Bob isn't in the car: his tuning is refused.
     b.send(ClientMsg::TuneVehicle { id: vid, colors: [6, 6], tuning: Tuning { engine: 1, ..Default::default() } }, true);
     std::thread::sleep(Duration::from_millis(200));

@@ -24,6 +24,8 @@ pub struct Vehicle {
     /// texture that replaces the bodywork's
     pub paintjob: Option<Arc<Texture>>,
     pub wheel_colour: Option<[u8; 3]>,
+    /// per cent bigger, per cent wider, cm further out; `fit` takes it up
+    pub wheel_fit: [i8; 3],
     /// paint: primary, secondary, and the rare third and fourth
     pub colours: [[u8; 3]; 4],
     centre: [f32; 3],
@@ -77,7 +79,7 @@ impl Vehicle {
 
     /// The vehicle's parts and everything fitted to it, undamaged.
     fn place(&mut self) {
-        self.placed = place(&self.clump, &self.parts, self.wheels);
+        self.placed = place(&self.clump, &self.parts, self.wheels, self.wheel_fit);
     }
 }
 
@@ -93,6 +95,7 @@ impl Showroom {
         for f in ["wheels.txd", "vehicle.txd"] {
             shared.extend(std::fs::read(game.root.join("models/generic").join(f)).map(|d| parse_txd(&d)).unwrap_or_default());
         }
+        shared.extend(parse_txd(&crate::wheels::txd()));
         Ok(Showroom { models: Img::open(&game.root.join("models/gta3.img"))?, shared: Arc::new(shared) })
     }
 
@@ -120,7 +123,7 @@ impl Showroom {
         car.parts.retain(|p| parts.contains(&p.name.as_str()));
         for name in parts {
             if !car.parts.iter().any(|p| p.name == *name) {
-                if let Some(clump) = self.models.read(&format!("{name}.dff")).and_then(|d| Clump::parse(&d)) {
+                if let Some(clump) = crate::wheels::dff_named(name).or_else(|| self.models.read(&format!("{name}.dff"))).and_then(|d| Clump::parse(&d)) {
                     car.parts.push(Part { name: name.to_string(), clump });
                 }
             }
@@ -131,7 +134,7 @@ impl Showroom {
     pub fn from_files(&self, dff: &[u8], txd: &[u8], v: &crate::VehicleModel) -> Option<Vehicle> {
         let clump = Clump::parse(dff)?;
         let wheels = (v.wheel_size, v.rear_wheel_ratio);
-        let placed = place(&clump, &[], wheels);
+        let placed = place(&clump, &[], wheels, [0; 3]);
         let textures = parse_txd(txd);
         let glassy = textures.iter().chain(self.shared.iter()).filter(|(_, t)| t.rgba.chunks_exact(4).any(|p| p[3] < 250)).map(|(n, _)| n.clone()).collect();
         let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
@@ -149,7 +152,7 @@ impl Showroom {
         }
         let radius = (0..3).map(|i| (hi[i] - lo[i]).powi(2)).sum::<f32>().sqrt() / 2.0;
         let centre = std::array::from_fn(|i| (lo[i] + hi[i]) / 2.0);
-        Some(Vehicle { clump, textures, shared: self.shared.clone(), glassy, parts: vec![], placed, wheels, paintjob: None, wheel_colour: None, colours: [[200; 3]; 4], centre, radius: radius.clamp(0.1, 500.0) })
+        Some(Vehicle { clump, textures, shared: self.shared.clone(), glassy, parts: vec![], placed, wheels, paintjob: None, wheel_colour: None, wheel_fit: [0; 3], colours: [[200; 3]; 4], centre, radius: radius.clamp(0.1, 500.0) })
     }
 }
 
@@ -159,7 +162,7 @@ pub fn paintjob(txd: &[u8]) -> Option<Arc<Texture>> {
 }
 
 /// Which meshes show on an undamaged vehicle, and where.
-fn place(clump: &Clump, parts: &[Part], (wheel_size, rear_ratio): (f32, f32)) -> Vec<Placed> {
+fn place(clump: &Clump, parts: &[Part], (wheel_size, rear_ratio): (f32, f32), fit: [i8; 3]) -> Vec<Placed> {
     let globals = clump.pose(None, 0.0);
     let name = |f: usize| clump.frames[f].name.as_str();
     let lineage = |f: usize| std::iter::successors(Some(f), |f| clump.frames[*f].parent);
@@ -211,7 +214,12 @@ fn place(clump: &Clump, parts: &[Part], (wheel_size, rear_ratio): (f32, f32)) ->
             let s = if spot.ends_with('f') { 1.0 } else { rear_ratio };
             // the left wheels are the right one turned round
             let side = if spot.starts_with('l') { -s } else { s };
-            out.push(Placed { part, mesh, at: g.mul(&Mat([[side, 0., 0.], [0., side, 0.], [0., 0., s], [0.; 3]])).mul(&rel), wheel: true });
+            let (big, wide) = (1.0 + fit[0] as f32 / 100.0, 1.0 + fit[1] as f32 / 100.0);
+            let mut hub = *g;
+            hub.0[3][0] += (fit[2] as f32 / 100.0 + (wide - 1.0) * 0.06) * side.signum();
+            // a bigger wheel lifts the car: here the wheel goes down instead
+            hub.0[3][2] -= (big - 1.0) * wheel_size * 0.5;
+            out.push(Placed { part, mesh, at: hub.mul(&Mat([[side * wide, 0., 0.], [0., side * big, 0.], [0., 0., s * big], [0.; 3]])).mul(&rel), wheel: true });
             any = true;
         }
         if !any && part.is_none() {
@@ -235,7 +243,7 @@ impl Picture for Vehicle {
                 let Some(mat) = mesh.materials.get(*m as usize) else { continue };
                 let [r, g, b, a] = mat.colour;
                 let paint = PAINT.iter().position(|p| *p == [r, g, b]);
-                let wheel_colour = self.wheel_colour.filter(|_| *wheel);
+                let wheel_colour = self.wheel_colour.filter(|_| *wheel && [r, g, b] != crate::wheels::RUBBER);
                 let [r, g, b] = match paint {
                     _ if wheel_colour.is_some() => wheel_colour.unwrap_or_default(),
                     Some(i) => self.colours[i],
