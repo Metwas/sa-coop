@@ -151,7 +151,7 @@ The launcher's Vehicles tab shows every vehicle in 3D. Choose its colours, paint
 
 ## Wheels
 
-21 detailed wheels of our own, next to the game's, in the Vehicles tab and the in-game menu (F7, Tune my vehicle, Wheels): mud terrain, beadlock and all-terrain (which grip off-road), and five-spoke, multi-spoke, mesh and deep dish, each in three rim sizes. **Wheel size**, **width** and **stance** work on any car's wheels; bigger ones lift it. They're for cars, not motorbikes, and everyone playing needs this version to see them. The models are made by `crates/gamedata/src/wheels.rs`.
+Detailed wheels of our own, next to the game's, in the Vehicles tab and the in-game menu (F7, Tune my vehicle, Wheels): mud terrain, beadlock and all-terrain (which grip off-road), and five-spoke, multi-spoke, mesh and deep dish, each in three rim sizes. **Wheel size**, **width** and **stance** work on any car's wheels; bigger ones lift it. Quads take the same ones, plus ATV knobblies (36 wheels in all). Motorbikes and bicycles have their own: motocross, trail, sport and cruiser, with size and width but not stance. Everyone playing needs this version to see them. The models are made by `crates/gamedata/src/wheels.rs`.
 
 ## Engine sounds
 

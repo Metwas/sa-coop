@@ -87,6 +87,18 @@ extern "C" fn hk_open_file(name: *const std::ffi::c_char, mode: *const std::ffi:
             let full = std::ffi::CString::new(format!("{dir}{sep}{n}")).unwrap_or_default();
             let f2 = fopen(full.as_ptr(), mode);
             crate::log!("  retry '{}' -> {}", full.to_string_lossy(), if f2.is_null() { "failed" } else { "ok" });
+            // another of the game's threads can change that directory just as
+            // this one's about to use it: look where its files are kept
+            if f2.is_null() && !n.contains(['\\', '/']) && c_str(mode as usize).starts_with('r') {
+                for sub in ["DATA", "TEXT", "MODELS", "ANIM"] {
+                    let full = std::ffi::CString::new(format!("{}{sub}\\{n}", c_str(game::FILEMGR_ROOT))).unwrap_or_default();
+                    let f = fopen(full.as_ptr(), mode);
+                    if !f.is_null() {
+                        crate::log!("  found in {sub}");
+                        return f;
+                    }
+                }
+            }
             if !f2.is_null() || !n.to_ascii_uppercase().ends_with(".GXT") {
                 return f2;
             }

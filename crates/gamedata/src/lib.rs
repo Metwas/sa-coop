@@ -793,6 +793,16 @@ impl TuningData {
         ids.iter().filter_map(|&id| self.part(id)).collect()
     }
 
+    /// The same, for any kind of vehicle (as in vehicles.ide).
+    pub fn parts_for_kind(&self, name: &str, kind: &str) -> Vec<&VehiclePart> {
+        match kind.to_ascii_lowercase().as_str() {
+            "car" => self.parts_for(name).into_iter().filter(|p| !wheels::is_bike(p.id)).collect(),
+            "quad" => self.parts.iter().filter(|p| p.category == "Wheels" && !wheels::is_bike(p.id)).collect(),
+            "bike" | "bmx" => self.parts.iter().filter(|p| wheels::is_bike(p.id)).collect(),
+            _ => vec![],
+        }
+    }
+
     /// Where on the car a part goes; each place takes one part.
     pub fn slot(&self, id: u16) -> &str {
         self.part(id).map_or("", |p| p.name.split('_').next().unwrap_or(""))

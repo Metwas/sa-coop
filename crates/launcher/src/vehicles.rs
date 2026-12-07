@@ -588,7 +588,7 @@ impl VehiclesTab {
         let Some(l) = &self.loaded else { return };
         let mut paint = self.paint;
         let mut wheels = self.tuning.wheel_colour;
-        let has_wheels = target.is_some_and(|v| matches!(v.kind.to_lowercase().as_str(), "car" | "mtruck" | "quad"));
+        let has_wheels = target.is_some_and(|v| matches!(v.kind.to_lowercase().as_str(), "car" | "mtruck" | "quad" | "bike" | "bmx"));
         if !has_wheels {
             self.painting = self.painting.min(1);
         }
@@ -660,7 +660,7 @@ impl VehiclesTab {
             jobs = jobs.max(own.unwrap_or(0));
         }
         let car = self.vehicle.as_ref();
-        let parts: Vec<_> = if v.kind.eq_ignore_ascii_case("car") { data.parts_for(&v.name).into_iter().filter(|p| car.is_none_or(|c| c.takes(&p.name))).collect() } else { vec![] };
+        let parts: Vec<_> = data.parts_for_kind(&v.name, &v.kind).into_iter().filter(|p| car.is_none_or(|c| c.takes(&p.name))).collect();
 
         theme::card(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -737,9 +737,10 @@ impl VehiclesTab {
                     ui.end_row();
                 }
             });
-            if matches!(v.kind.to_lowercase().as_str(), "car" | "mtruck" | "quad") {
+            if matches!(v.kind.to_lowercase().as_str(), "car" | "mtruck" | "quad" | "bike" | "bmx") {
                 let mut fit = t.fit();
-                for (value, (name, unit, lo, hi)) in fit.iter_mut().zip(protocol::WHEEL_FIT) {
+                let bike = v.kind.to_lowercase().starts_with('b');
+                for (value, (name, unit, lo, hi)) in fit.iter_mut().zip(protocol::WHEEL_FIT).take(if bike { 2 } else { 3 }) {
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
                         ui.label(name);

@@ -285,7 +285,7 @@ pub struct Tuning {
 /// Wheel settings: name, unit, least and most.
 pub const WHEEL_FIT: [(&str, &str, i8, i8); 3] = [("Wheel size", "%", -25, 60), ("Wheel width", "%", -35, 90), ("Wheel stance", " cm", -10, 25)];
 /// Wheels of our own, after the game's parts.
-pub const OWN_WHEELS: std::ops::RangeInclusive<u16> = 6600..=6620;
+pub const OWN_WHEELS: std::ops::RangeInclusive<u16> = 6600..=6635;
 
 impl Tuning {
     pub fn fit(&self) -> [i8; 3] {

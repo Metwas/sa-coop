@@ -6,6 +6,8 @@
 
 use std::f32::consts::TAU;
 
+/// How much wider a motorbike's back wheel is.
+pub const REAR_WIDER: f32 = 1.3;
 /// Model ids the game leaves unused.
 pub const FIRST_ID: u16 = 6600;
 /// Where the game lists its tuning parts.
@@ -20,6 +22,12 @@ enum Tyre {
     Road,
     AllTerrain,
     Mud,
+    /// wide and soft, for quads
+    Balloon,
+    // ---- motorbikes
+    Knobbly,
+    Trail,
+    Street,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -31,6 +39,9 @@ enum Rim {
     Steel,
     Beadlock,
     SixSpoke,
+    // ---- motorbikes
+    Wire,
+    Cast,
 }
 
 struct Design {
@@ -42,9 +53,10 @@ struct Design {
 }
 
 const ROAD: [(u8, f32); 3] = [(17, 0.66), (19, 0.74), (22, 0.83)];
+const DIRT: [(u8, f32); 3] = [(18, 0.66), (19, 0.73), (21, 0.80)];
 const OFFROAD: [(u8, f32); 3] = [(15, 0.50), (17, 0.58), (20, 0.68)];
 
-const DESIGNS: [Design; 7] = [
+const DESIGNS: [Design; 12] = [
     Design { label: "Mud terrain", tyre: Tyre::Mud, rim: Rim::Steel, sizes: OFFROAD },
     Design { label: "Beadlock mud", tyre: Tyre::Mud, rim: Rim::Beadlock, sizes: OFFROAD },
     Design { label: "All-terrain", tyre: Tyre::AllTerrain, rim: Rim::SixSpoke, sizes: OFFROAD },
@@ -52,7 +64,14 @@ const DESIGNS: [Design; 7] = [
     Design { label: "Multi-spoke", tyre: Tyre::Road, rim: Rim::MultiSpoke, sizes: ROAD },
     Design { label: "Mesh", tyre: Tyre::Road, rim: Rim::Mesh, sizes: ROAD },
     Design { label: "Deep dish", tyre: Tyre::Road, rim: Rim::DeepDish, sizes: ROAD },
+    Design { label: "ATV knobbly", tyre: Tyre::Balloon, rim: Rim::SixSpoke, sizes: [(8, 0.40), (10, 0.47), (12, 0.55)] },
+    Design { label: "Motocross", tyre: Tyre::Knobbly, rim: Rim::Wire, sizes: DIRT },
+    Design { label: "Trail", tyre: Tyre::Trail, rim: Rim::Wire, sizes: DIRT },
+    Design { label: "Sport", tyre: Tyre::Street, rim: Rim::Cast, sizes: [(17, 0.68), (18, 0.75), (19, 0.82)] },
+    Design { label: "Cruiser", tyre: Tyre::Street, rim: Rim::Wire, sizes: [(15, 0.58), (16, 0.65), (18, 0.74)] },
 ];
+/// The first that's for motorbikes.
+const FIRST_BIKE: usize = 8;
 
 pub const COUNT: u16 = DESIGNS.len() as u16 * 3;
 
@@ -79,9 +98,14 @@ pub fn label(id: u16) -> Option<String> {
     pick(id).map(|(d, (inches, _))| format!("{} {inches} inch", d.label))
 }
 
+/// For motorbikes and bicycles, rather than cars and quads.
+pub fn is_bike(id: u16) -> bool {
+    is_ours(id) && (id - FIRST_ID) as usize / 3 >= FIRST_BIKE
+}
+
 /// Grips on dirt.
 pub fn is_offroad(id: u16) -> bool {
-    pick(id).is_some_and(|(d, _)| d.tyre != Tyre::Road)
+    pick(id).is_some_and(|(d, _)| !matches!(d.tyre, Tyre::Road | Tyre::Street))
 }
 
 /// Its model, by name.
@@ -219,6 +243,22 @@ impl Mesh {
         }
     }
 
+    /// Everything added since `from` (a count of vertices and of triangles),
+    /// again on the other side of the wheel.
+    fn mirror(&mut self, from: (usize, usize)) {
+        let shift = (self.pos.len() - from.0) as u16;
+        for i in from.0..self.pos.len() {
+            let (p, n) = (self.pos[i], self.nrm[i]);
+            self.pos.push([-p[0], p[1], p[2]]);
+            self.nrm.push([-n[0], n[1], n[2]]);
+            self.uv.push(self.uv[i]);
+        }
+        for i in from.1..self.tris.len() {
+            let ([a, b, c], mat) = self.tris[i];
+            self.tris.push(([a + shift, c + shift, b + shift], mat));
+        }
+    }
+
     /// A block of rubber standing up from the tread: corners as (angle, x),
     /// from radius `r0` to `r1`, smaller at the top.
     fn block(&mut self, corners: &[P2], r0: f32, r1: f32) {
@@ -312,6 +352,7 @@ fn build(d: &Design, frac: f32) -> Mesh {
         Rim::Steel => [78, 78, 80],
         Rim::Beadlock => [104, 104, 108],
         Rim::SixSpoke => [168, 168, 172],
+        Rim::Cast => [120, 120, 124],
         _ => [255; 3],
     };
     let mut m = Mesh { metal, ..Default::default() };
@@ -322,7 +363,15 @@ fn build(d: &Design, frac: f32) -> Mesh {
         Tyre::Road => 0.150,
         Tyre::AllTerrain => 0.162,
         Tyre::Mud => 0.172,
+        Tyre::Balloon => 0.225,
+        Tyre::Knobbly | Tyre::Trail => 0.098,
+        Tyre::Street => 0.104,
     };
+    if matches!(d.rim, Rim::Wire | Rim::Cast) {
+        bike_tyre(&mut m, d.tyre, outer, rr, w);
+        bike_rim(&mut m, d.rim, rr, w);
+        return m;
+    }
     tyre(&mut m, d.tyre, outer, rr, w);
     rim(&mut m, d.rim, rr, w);
     m
@@ -333,7 +382,8 @@ fn tyre(m: &mut Mesh, kind: Tyre, outer: f32, rr: f32, w: f32) {
     let tread = match kind {
         Tyre::Road => outer,
         Tyre::AllTerrain => outer - 0.016,
-        Tyre::Mud => outer - 0.030,
+        Tyre::Mud | Tyre::Balloon => outer - 0.030,
+        _ => outer,
     };
     let h = tread - rr;
     let v = |t: f32| SIDE.0 + (SIDE.1 - SIDE.0) * t;
@@ -371,8 +421,8 @@ fn tyre(m: &mut Mesh, kind: Tyre, outer: f32, rr: f32, w: f32) {
     m.turn(&[(-edge, tread - 0.003, GROOVE.0), (0.0, tread, GROOVE.1), (edge, tread - 0.003, GROOVE.0)], STEPS, RUBBER_MAT, |_, t| t * 8.0);
     let base = tread - 0.006;
     match kind {
-        Tyre::Mud => {
-            let n = 22;
+        Tyre::Mud | Tyre::Balloon => {
+            let n = if kind == Tyre::Mud { 22 } else { 16 };
             let p = TAU / n as f32;
             for k in 0..n {
                 for s in [-1.0f32, 1.0] {
@@ -423,7 +473,7 @@ fn rim(m: &mut Mesh, kind: Rim, rr: f32, w: f32) {
         Rim::DeepDish => (0.02 * w, 0.10 * w, 0.080),
         Rim::Steel => (0.34 * w, 0.50 * w, 0.095),
         Rim::Beadlock => (0.52 * w, 0.36 * w, 0.090),
-        Rim::SixSpoke => (0.62 * w, 0.44 * w, 0.085),
+        _ => (0.62 * w, 0.44 * w, 0.085f32.min(rr * 0.42)),
     };
     let flat = |shade: f32| move |_: usize, _: f32| shade;
     // lip, then the barrel going in, darker as it goes
@@ -489,7 +539,7 @@ fn rim(m: &mut Mesh, kind: Rim, rr: f32, w: f32) {
                 }
             }
         }
-        Rim::SixSpoke => {
+        Rim::SixSpoke | Rim::Wire | Rim::Cast => {
             for k in 0..6 {
                 m.spoke(&straight(k as f32 / 6.0 * TAU, 0.030, 0.036, end), deep);
             }
@@ -534,6 +584,94 @@ fn rim(m: &mut Mesh, kind: Rim, rr: f32, w: f32) {
             m.bolt(r * a.cos(), r * a.sin(), 0.0075, lip + 0.012, lip + 0.023, 6, DARK, 0.85);
         }
     }
+}
+
+/// Round in section, so it can lean.
+fn bike_tyre(m: &mut Mesh, kind: Tyre, outer: f32, rr: f32, w: f32) {
+    const STEPS: usize = 48;
+    let tall = match kind {
+        Tyre::Knobbly => 0.030,
+        Tyre::Trail => 0.016,
+        _ => 0.0,
+    };
+    let top = outer - tall;
+    // how far down the tread is, out from the middle
+    let drop = |x: f32| 0.072 * (x / w).powi(2);
+    let bead = 0.62 * w;
+    let h = top - drop(w * 0.9) - rr;
+    let v = |t: f32| SIDE.0 + (SIDE.1 - SIDE.0) * t;
+    let from = (m.pos.len(), m.tris.len());
+    // half of it, from the middle of the tread out and down to the rim
+    let tread = |k: usize| if tall > 0.0 { GROOVE.0 } else { TREAD.0 + (TREAD.1 - TREAD.0) * k as f32 / 4.0 };
+    let crown: Vec<_> = [0.0, 0.25, 0.5, 0.75, 0.9].iter().enumerate().map(|(k, t)| (t * w, top - drop(t * w), tread(k))).collect();
+    m.turn(&crown, STEPS, RUBBER_MAT, |_, t| t * 18.0);
+    let side = [(0.90 * w, top - drop(0.9 * w), v(0.0)), (0.99 * w, rr + h * 0.62, v(0.3)), (0.92 * w, rr + h * 0.30, v(0.65)), (0.76 * w, rr + h * 0.08, v(0.9)), (bead, rr + 0.004, v(1.0))];
+    m.turn(&side, STEPS, RUBBER_MAT, |_, t| t * 2.0);
+    if tall > 0.0 {
+        let n = if kind == Tyre::Knobbly { 30 } else { 38 };
+        let p = TAU / n as f32;
+        for k in 0..n {
+            let a = k as f32 * p;
+            let mut knob = |a: f32, x0: f32, x1: f32, long: f32| {
+                let mid = (x0 + x1) / 2.0 * w;
+                let lean = (x1 - x0) * 0.25 * p;
+                let c = [[a - p * long, x0 * w], [a + p * long, x0 * w], [a + p * long + lean, x1 * w], [a - p * long + lean, x1 * w]];
+                m.block(&c, top - drop(mid) - 0.012, outer - drop(mid));
+            };
+            // by turns: one across the middle (half here, half mirrored) and a pair
+            if k % 2 == 0 {
+                knob(a, 0.0, 0.26, 0.30);
+                knob(a + p * 0.1, 0.60, 0.80, 0.30);
+            } else {
+                knob(a, 0.16, 0.46, 0.28);
+                knob(a, 0.66, 0.86, 0.30);
+            }
+            knob(a + p * 0.5, 0.86, 1.02, 0.26);
+        }
+    }
+    m.mirror(from);
+}
+
+/// Seen from both sides, and through.
+fn bike_rim(m: &mut Mesh, kind: Rim, rr: f32, w: f32) {
+    const STEPS: usize = 40;
+    let from = (m.pos.len(), m.tris.len());
+    let lip = 0.66 * w;
+    let hoop = [(lip - 0.008, rr + 0.010, METAL), (lip, rr + 0.008, METAL), (lip, rr - 0.004, METAL), (lip - 0.010, rr - 0.012, METAL), (lip * 0.5, rr - 0.022, METAL), (0.0, rr - 0.026, METAL)];
+    m.turn(&hoop, STEPS, METAL_MAT, |k, _| [0.7, 0.95, 0.9, 0.8, 0.6, 0.45][k]);
+    let end = rr - 0.018;
+    let (hub_r, hub_x) = if kind == Rim::Wire { (0.048, 0.072) } else { (0.062, 0.060) };
+    if kind == Rim::Wire {
+        // thin spokes, laced both ways
+        for k in 0..18 {
+            let a = k as f32 / 18.0 * TAU;
+            let s = if k % 2 == 0 { 1.0 } else { -1.0 };
+            m.spoke(&[(a, hub_r * 0.9, 0.0036, hub_x - 0.006), (a + s * 0.38, end, 0.0034, 0.012)], 0.006);
+        }
+    } else {
+        for k in 0..6 {
+            let a = k as f32 / 6.0 * TAU;
+            // each splits in two at the hoop
+            let fork = hub_r + (end - hub_r) * 0.5;
+            m.spoke(&[(a, hub_r * 0.8, 0.017, 0.046), (a, fork, 0.013, 0.034)], 0.034);
+            for s in [-1.0f32, 1.0] {
+                m.spoke(&[(a, fork - 0.008, 0.010, 0.034), (a + s * 0.16, end, 0.009, 0.030)], 0.030);
+            }
+        }
+    }
+    m.turn(&[(0.0, hub_r * 0.9, METAL), (hub_x - 0.012, hub_r * 0.9, METAL), (hub_x - 0.012, hub_r, METAL), (hub_x, hub_r, METAL), (hub_x + 0.004, hub_r - 0.006, METAL), (hub_x + 0.006, 0.020, METAL), (hub_x + 0.02, 0.018, METAL), (hub_x + 0.02, 0.0, METAL)], 20, METAL_MAT, |k, _| [0.5, 0.35, 0.5, 0.75, 0.9, 0.7, 0.5, 0.3][k]);
+    // brake disc, with its carrier
+    let disc = (rr * 0.5).min(0.19);
+    let x = hub_x + 0.004;
+    m.turn(&[(x - 0.008, disc, DARK), (x, disc, DARK), (x, disc * 0.68, DARK), (x - 0.008, disc * 0.68, DARK)], 32, METAL_MAT, |k, _| [0.5, 0.9, 0.75, 0.4][k]);
+    // (its inside face)
+    m.turn(&[(x - 0.008, disc * 0.68, DARK), (x - 0.008, disc, DARK)], 32, METAL_MAT, |_, _| 0.45);
+    for k in 0..6 {
+        m.spoke(&[(k as f32 / 6.0 * TAU, hub_r * 0.7, 0.008, x), (k as f32 / 6.0 * TAU + 0.12, disc * 0.72, 0.007, x)], 0.006);
+        let a = (k as f32 + 0.5) / 6.0 * TAU;
+        m.bolt(hub_r * 0.75 * a.cos(), hub_r * 0.75 * a.sin(), 0.006, hub_x, hub_x + 0.010, 6, DARK, 0.7);
+    }
+    m.mirror(from);
 }
 
 // --------------------------------------------------------------- model files
@@ -813,13 +951,15 @@ mod tests {
             let m = build(d, frac);
             assert!(m.pos.len() < 20_000 && m.tris.len() < 9_000 && m.tris.len() > 1_500, "{} {}", name(id), m.tris.len());
             for p in &m.pos {
-                assert!(p.iter().all(|c| c.is_finite()) && (p[1] * p[1] + p[2] * p[2]).sqrt() < 0.502 && p[0].abs() < 0.2, "{} {p:?}", name(id));
+                assert!(p.iter().all(|c| c.is_finite()) && (p[1] * p[1] + p[2] * p[2]).sqrt() < 0.503 && p[0].abs() < 0.26, "{} {p:?}", name(id));
             }
             assert!(m.nrm.iter().all(|n| (dot(*n, *n) - 1.0).abs() < 0.01));
             assert!(Clump::parse(&dff(id).unwrap()).is_some());
             assert!(dff_named(&name(id)).is_some() && label(id).is_some());
         }
         assert!(is_offroad(FIRST_ID) && !is_offroad(FIRST_ID + COUNT - 1) && !is_ours(FIRST_ID + COUNT));
+        assert!(!is_bike(6623) && is_bike(6624) && label(6624).unwrap().starts_with("Motocross"));
+        assert_eq!(FIRST_ID + COUNT - 1, 6635); // as in protocol::OWN_WHEELS
     }
 
     #[test]

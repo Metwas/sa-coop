@@ -175,10 +175,37 @@ fn place(clump: &Clump, parts: &[Part], (wheel_size, rear_ratio): (f32, f32), fi
 
     let mut out = vec![];
     let mut wheels = vec![];
+    let mut bike_wheels: Vec<usize> = vec![];
     for (i, m) in clump.meshes.iter().enumerate() {
         let n = name(m.frame);
         let hidden = n.ends_with("_dam") || n.ends_with("_vlo") || n.contains("_lo_") || (n.starts_with("extra") && Some(n) != extra.as_deref()) || (n.starts_with("moving_rotor") && still_rotor);
         if hidden || lineage(m.frame).any(|f| replaced.contains(&name(f))) {
+            continue;
+        }
+        // a motorbike's two wheels are separate
+        if let Some(w) = lineage(m.frame).find(|f| matches!(name(*f), "wheel_front" | "wheel_rear")) {
+            let (big, wide) = (1.0 + fit[0] as f32 / 100.0, 1.0 + fit[1] as f32 / 100.0);
+            let rear = name(w) == "wheel_rear";
+            let size = if rear { wheel_size * rear_ratio } else { wheel_size };
+            let mut hub = globals[w];
+            hub.0[3][2] -= (big - 1.0) * size * 0.5;
+            let scale = |s: f32, x: f32| Mat([[x * wide, 0., 0.], [0., s * big, 0.], [0., 0., s * big], [0.; 3]]);
+            match new_wheel {
+                // (once each, however many pieces the old one's in)
+                Some(i) if !bike_wheels.contains(&w) => {
+                    bike_wheels.push(w);
+                    let at = hub.mul(&scale(size, if rear { size * crate::wheels::REAR_WIDER } else { size }));
+                    out.extend((0..parts[i].clump.meshes.len()).map(|mesh| Placed { part: Some(i), mesh, at, wheel: true }));
+                }
+                Some(_) => {}
+                None => {
+                    let mut rel = Mat::ID;
+                    for f in lineage(m.frame).take_while(|f| *f != w) {
+                        rel = clump.frames[f].local.mul(&rel);
+                    }
+                    out.push(Placed { part: None, mesh: i, at: hub.mul(&scale(1.0, 1.0)).mul(&rel), wheel: true });
+                }
+            }
             continue;
         }
         match lineage(m.frame).find(|f| name(*f) == "wheel") {

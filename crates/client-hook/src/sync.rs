@@ -122,6 +122,8 @@ struct NetVehicle {
     knocked: Option<(Instant, Instant)>,
     told: Instant,
     health: f32,
+    /// wheels of ours fitted to a motorbike here
+    bike_wheels: Option<u16>,
     tuning: protocol::Tuning,
     /// what's actually on the local car (None = nothing applied yet)
     applied: Option<(Handle, protocol::Tuning, [u8; 2])>,
@@ -525,7 +527,7 @@ impl Sync {
             self.vehicles
                 .values()
                 .filter_map(|v| {
-                    let fit = crate::wheels::Fit { by: v.tuning.fit(), offroad: v.tuning.parts.iter().any(|p| gamedata::wheels::is_offroad(*p)) };
+                    let fit = crate::wheels::Fit { by: v.tuning.fit(), offroad: v.tuning.parts.iter().any(|p| gamedata::wheels::is_offroad(*p)), replaced: v.bike_wheels.is_some() };
                     Some((veh_valid(v.handle)?.1, fit)).filter(|f| f.1 != Default::default())
                 })
                 .collect(),
@@ -1450,6 +1452,7 @@ impl Sync {
             knocked: None,
             told: Instant::now(),
             health: 1000.0,
+            bike_wheels: None,
                 waypoints: vec![],
                 tuning: Default::default(),
                 applied: None,
@@ -1603,6 +1606,7 @@ impl Sync {
             knocked: None,
             told: Instant::now(),
             health: 1000.0,
+            bike_wheels: None,
                 waypoints: vec![],
                 tuning: info.tuning.clone(),
                 applied: None,
@@ -1636,6 +1640,7 @@ impl Sync {
             knocked: None,
             told: Instant::now(),
             health: 1000.0,
+            bike_wheels: None,
                 waypoints: vec![],
                 tuning: Default::default(),
                 applied: None,
@@ -1763,13 +1768,16 @@ impl Sync {
             Some((h, tuning, colors, jobs)) => {
                 let model = game::vehicle_ptr(*h).map(|p| unsafe { crate::mem::read::<u16>(p + game::ENT_MODEL) }).unwrap_or(0);
                 let (name, kind) = self.model_info(model);
-                let takes_parts = kind == "car";
                 let view = crate::menu::TuneView {
                     car_label: name.clone(),
-                    parts: if takes_parts { self.tuning_data.parts_for(&name) } else { vec![] },
+                    parts: self.tuning_data.parts_for_kind(&name, &kind),
                     colours: &self.tuning_data.colours,
                     paintjobs: *jobs,
-                    wheels: matches!(kind.as_str(), "car" | "mtruck" | "quad"),
+                    wheels: match kind.as_str() {
+                        "car" | "mtruck" | "quad" => 3,
+                        "bike" | "bmx" => 2,
+                        _ => 0,
+                    },
                     tuning,
                     colors: *colors,
                 };
@@ -3652,9 +3660,11 @@ fn find_local_vehicle(model: u16, pos: Vec3, known: &HashMap<VehicleId, NetVehic
 /// Bring the local car in line with its replicated tuning. Non-blocking: if a
 /// part's model isn't streamed in yet it's requested and we try again next frame.
 unsafe fn apply_tuning(v: &mut NetVehicle, h: Handle, ptr: usize, data: &gamedata::TuningData) {
-    let want: Vec<u16> = v.tuning.parts.iter().flat_map(|&p| std::iter::once(p).chain(data.linked(p))).filter(|p| crate::wheels::available(*p)).collect();
+    let bike = crate::wheels::is_bike(ptr);
+    let takes = |p: &u16| crate::wheels::available(*p) && bike == gamedata::wheels::is_bike(*p);
+    let want: Vec<u16> = v.tuning.parts.iter().flat_map(|&p| std::iter::once(p).chain(data.linked(p))).filter(takes).collect();
     let (old_parts, old_t) = match &v.applied {
-        Some((ah, t, _)) if *ah == h => (t.parts.iter().flat_map(|&p| std::iter::once(p).chain(data.linked(p))).filter(|p| crate::wheels::available(*p)).collect::<Vec<u16>>(), Some(t.clone())),
+        Some((ah, t, _)) if *ah == h => (t.parts.iter().flat_map(|&p| std::iter::once(p).chain(data.linked(p))).filter(takes).collect::<Vec<u16>>(), Some(t.clone())),
         _ => (vec![], None),
     };
     let mut ready = true;
@@ -3667,10 +3677,23 @@ unsafe fn apply_tuning(v: &mut NetVehicle, h: Handle, ptr: usize, data: &gamedat
     if !ready {
         return;
     }
-    for &m in old_parts.iter().filter(|m| !want.contains(m)) {
+    if v.applied.as_ref().is_none_or(|a| a.0 != h) {
+        v.bike_wheels = None; // another bike
+    }
+    if bike {
+        let on = want.last().copied();
+        if on != v.bike_wheels {
+            crate::wheels::fit_bike(ptr, on);
+            v.bike_wheels = on;
+        }
+        for m in &want {
+            Cmd::new(op::MARK_VEHICLE_MOD_AS_NO_LONGER_NEEDED).i(*m as i32).run();
+        }
+    }
+    for &m in old_parts.iter().filter(|m| !bike && !want.contains(m)) {
         Cmd::new(op::REMOVE_VEHICLE_MOD).i(h).i(m as i32).run();
     }
-    for &m in want.iter().filter(|m| !old_parts.contains(m)) {
+    for &m in want.iter().filter(|m| !bike && !old_parts.contains(m)) {
         Cmd::new(op::ADD_VEHICLE_MOD).i(h).i(m as i32).out(0).run();
         Cmd::new(op::MARK_VEHICLE_MOD_AS_NO_LONGER_NEEDED).i(m as i32).run();
     }

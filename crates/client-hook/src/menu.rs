@@ -121,8 +121,8 @@ pub struct TuneView<'a> {
     pub parts: Vec<&'a gamedata::VehiclePart>,
     pub colours: &'a [(u8, String)],
     pub paintjobs: u8,
-    /// has wheels that can be resized
-    pub wheels: bool,
+    /// how many of the wheel settings it takes
+    pub wheels: usize,
     pub tuning: &'a protocol::Tuning,
     pub colors: [u8; 2],
 }
@@ -158,12 +158,12 @@ pub fn tuning_items(v: Option<&TuneView>) -> Vec<Item> {
         out.push(Item { label, kind: Kind::Sub(items) });
     }
 
-    if v.wheels {
-        let page = protocol::WHEEL_FIT.iter().zip(t.fit()).enumerate().map(|(i, ((name, unit, lo, hi), now))| {
+    if v.wheels > 0 {
+        let page = protocol::WHEEL_FIT.iter().take(v.wheels).zip(t.fit()).enumerate().map(|(i, ((name, unit, lo, hi), now))| {
             let along = |x: i8| (x as f32 - *lo as f32) / (*hi as f32 - *lo as f32);
             Item { label: name.to_string(), kind: Kind::Slide { at: along(now), usual: along(0), value: format!("{now:+}{unit}"), id: (WHEEL_FIT_GROUP, i) } }
         });
-        out.push(sub("Wheel size & stance", page.collect()));
+        out.push(sub(if v.wheels > 2 { "Wheel size & stance" } else { "Wheel size" }, page.collect()));
     }
 
     // paint
@@ -630,7 +630,7 @@ mod tests {
         let Some(root) = gamedata::GameInstall::guess() else { return };
         let data = gamedata::GameInstall::new(root).tuning().unwrap();
         let tuning = protocol::Tuning { parts: vec![1010], ..Default::default() };
-        let view = TuneView { car_label: "sultan".into(), parts: data.parts_for("sultan"), colours: &data.colours, paintjobs: 3, wheels: true, tuning: &tuning, colors: [3, 1] };
+        let view = TuneView { car_label: "sultan".into(), parts: data.parts_for("sultan"), colours: &data.colours, paintjobs: 3, wheels: 3, tuning: &tuning, colors: [3, 1] };
         let mut m = Menu::new(&[], &[], &[]);
         m.set_tuning(tuning_items(Some(&view)));
         fn walk(m: &mut Menu, depth: usize, actions: &mut usize) {
