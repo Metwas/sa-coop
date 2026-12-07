@@ -5,6 +5,7 @@ use crate::mem::{read, redirect_call};
 use crate::menu::{Row, RowKind, View};
 use std::ffi::CString;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 /// In Render2dStuff: its last call before it flushes the text.
@@ -18,6 +19,16 @@ const SCREEN_H: usize = 0x00C1_7048;
 const COLOURS: usize = 0x00B4_E480;
 // CSprite2d
 const DRAW_RECT: usize = 0x0072_7B60;
+const DRAW_SPRITE: usize = 0x0072_8350;
+// RenderWare
+const RASTER_CREATE: usize = 0x007F_B230;
+const RASTER_LOCK: usize = 0x007F_B2D0;
+const RASTER_UNLOCK: usize = 0x007F_AEC0;
+const TEXTURE_CREATE: usize = 0x007F_37C0;
+
+/// The logo: blue, green, red, alpha (made from the launcher's icon).
+static LOGO: &[u8; LOGO_SIZE * LOGO_SIZE * 4] = include_bytes!("../assets/logo.bgra");
+const LOGO_SIZE: usize = 128;
 // CFont
 const SET_SCALE: usize = 0x0071_9380;
 const SET_COLOUR: usize = 0x0071_9430;
@@ -153,6 +164,48 @@ unsafe fn state(which: u32, value: usize) {
     set(which, value);
 }
 
+/// The logo as a texture for the game. 0: it couldn't be made.
+unsafe fn logo() -> usize {
+    static TEXTURE: OnceLock<usize> = OnceLock::new();
+    *TEXTURE.get_or_init(|| {
+        let create: extern "C" fn(i32, i32, i32, i32) -> usize = std::mem::transmute(RASTER_CREATE);
+        let lock: extern "C" fn(usize, u32, u32) -> *mut u8 = std::mem::transmute(RASTER_LOCK);
+        let unlock: extern "C" fn(usize) = std::mem::transmute(RASTER_UNLOCK);
+        let texture: extern "C" fn(usize) -> usize = std::mem::transmute(TEXTURE_CREATE);
+        // a texture, 8 bits each of red, green, blue and alpha
+        let raster = create(LOGO_SIZE as i32, LOGO_SIZE as i32, 32, 0x504);
+        if raster == 0 {
+            return 0;
+        }
+        let to = lock(raster, 0, 1);
+        if to.is_null() {
+            return 0;
+        }
+        let stride = read::<i32>(raster + 0x18) as usize;
+        if stride >= LOGO_SIZE * 4 {
+            for (i, row) in LOGO.chunks_exact(LOGO_SIZE * 4).enumerate() {
+                std::ptr::copy_nonoverlapping(row.as_ptr(), to.add(i * stride), row.len());
+            }
+        }
+        unlock(raster);
+        if stride >= LOGO_SIZE * 4 { texture(raster) } else { 0 }
+    })
+}
+
+/// False: there isn't one to draw.
+unsafe fn draw_logo(x: f32, y: f32, size: f32, fade: f32) -> bool {
+    let texture = logo();
+    if texture == 0 {
+        return false;
+    }
+    state(9, 2); // smooth when scaled
+    state(12, 1);
+    let draw: extern "thiscall" fn(*const usize, *const [f32; 4], *const [u8; 4]) = std::mem::transmute(DRAW_SPRITE);
+    let a = (255.0 * fade.clamp(0.0, 1.0)) as u8;
+    draw(&texture, &[x, y + size, x + size, y], &[255, 255, 255, a]);
+    true
+}
+
 /// Things that move smoothly.
 pub struct Anim {
     last: Instant,
@@ -216,9 +269,13 @@ impl Anim {
         // ---- panel, header
         round(x - 1.0, y - 1.0, w + 2.0, height + 2.0, 17.0 * k, LINE.fade(a));
         round(x, y, w, height, 16.0 * k, PANEL.fade(a));
-        round(x + pad + 2.0 * k, y + 22.0 * k, 5.0 * k, 48.0 * k, 2.5 * k, ACCENT.fade(a));
-        let tx = x + pad + 20.0 * k;
-        text(tx, y + 32.0 * k, 19.0 * k, 1, Align::Left, ACCENT.fade(a), &v.crumbs);
+        let tx = if draw_logo((x + pad).round(), (y + 10.0 * k).round(), (74.0 * k).round(), a) {
+            x + pad + 86.0 * k
+        } else {
+            round(x + pad + 2.0 * k, y + 22.0 * k, 5.0 * k, 48.0 * k, 2.5 * k, ACCENT.fade(a));
+            x + pad + 20.0 * k
+        };
+        text(tx, y + 32.0 * k, 19.0 * k, 1, Align::Left, ACCENT.fade(a), if v.crumbs.len() > 30 { v.crumbs.rsplit("  /  ").next().unwrap_or_default() } else { &v.crumbs });
         text(tx, y + 57.0 * k, 33.0 * k, 1, Align::Left, TEXT.fade(a), &v.title);
         text(right, y + 57.0 * k, 20.0 * k, 1, Align::Right, DIM.fade(a), &format!("{} / {}", v.cursor + 1, v.count));
         let top = y + head;
