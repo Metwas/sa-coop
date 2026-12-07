@@ -39,8 +39,16 @@ pub enum Action {
     GarageSave,
     GarageSpawn(usize),
     GarageDelete(usize),
+    // ---- saved sets (None: a new one)
+    WeaponsSave(Option<usize>),
+    WeaponsUse(usize),
+    WeaponsDelete(usize),
+    OutfitSave(Option<usize>),
+    OutfitUse(usize),
+    OutfitDelete(usize),
 }
 
+pub const SETS_LABEL: &str = "Saved sets & outfits";
 pub const GARAGE_LABEL: &str = "Garage";
 
 /// Garage page: save the current car, and every saved car with spawn/delete.
@@ -501,7 +509,7 @@ fn build(peds: &[(u16, String)], clothes: &[(u8, String, String, String)], skins
         ],
     );
 
-    vec![player, powers, sub("Clothes (CJ)", clothes_menu), weapons, vehicles, sub(TUNING_LABEL, tuning_items(None)), sub(GARAGE_LABEL, garage_items(&[], false)), spawn, world]
+    vec![player, powers, sub("Clothes (CJ)", clothes_menu), weapons, vehicles, sub(TUNING_LABEL, tuning_items(None)), sub(GARAGE_LABEL, garage_items(&[], false)), sub(SETS_LABEL, vec![act("Nothing saved", Action::Noop)]), spawn, world]
 }
 
 #[cfg(test)]

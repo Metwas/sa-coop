@@ -14,6 +14,7 @@ mod log;
 mod mem;
 mod net;
 mod powers;
+mod profiles;
 mod menu;
 mod sounds;
 mod swaps;

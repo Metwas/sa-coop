@@ -183,6 +183,9 @@ pub struct Sync {
     garage: Vec<protocol::SavedVehicle>,
     /// read from disk since the menu was opened
     garage_fresh: bool,
+    /// saved weapon sets and outfits; None: the file can't be read
+    profiles: Option<crate::profiles::Profiles>,
+    profiles_shown: bool,
     garage_page: Option<(bool, usize)>,
     menu_ped_info: HashMap<Handle, (u16, u16)>,
     next_owned_id: u16,
@@ -339,6 +342,8 @@ impl Sync {
             powers: crate::powers::Powers::new(),
             garage: load_garage(),
             garage_fresh: false,
+            profiles: None,
+            profiles_shown: false,
             car_ammo: (0, 0, 0),
             was_on_mission: false,
             chat: None,
@@ -686,6 +691,12 @@ impl Sync {
             // the launcher adds cars to the same file
             self.garage = load_garage();
             self.garage_page = None;
+            self.profiles = crate::profiles::load();
+            self.profiles_shown = false;
+        }
+        if self.menu.open && !self.profiles_shown {
+            self.profiles_shown = true;
+            self.menu.set_page(crate::menu::SETS_LABEL, crate::profiles::items(self.profiles.as_ref()));
         }
         self.garage_fresh = self.menu.open;
         if self.menu.open {
@@ -708,6 +719,126 @@ impl Sync {
         } else {
             self.menu_seen = None;
         }
+    }
+
+    /// Saving and using weapon sets and outfits.
+    fn profile_action(&mut self, a: crate::menu::Action, pchar: Handle, me: usize, car: Option<Handle>) {
+        use crate::menu::Action as A;
+        use crate::profiles::{self, Outfit, WeaponSet};
+        self.profiles = profiles::load();
+        self.profiles_shown = false;
+        let Some(p) = &mut self.profiles else {
+            self.menu.notify("profiles.json can't be read");
+            return;
+        };
+        let done = match a {
+            A::WeaponsSave(at) => {
+                let (all, held) = unsafe { game::weapons(me) };
+                let weapons: Vec<(u8, u32)> = all.into_iter().filter(|(ty, ammo)| *ty != 40 && profiles::weapon(*ty).is_some() && (*ammo > 0 || !profiles::uses_ammo(*ty))).collect();
+                if weapons.is_empty() {
+                    self.menu.notify("You have no weapons");
+                    return;
+                }
+                match at {
+                    Some(i) => {
+                        let Some(s) = p.weapons.get_mut(i) else { return };
+                        (s.weapons, s.held) = (weapons, held);
+                        format!("Updated {}", s.name)
+                    }
+                    None => {
+                        let name = profiles::free_name("Set", true, p.weapons.iter().map(|s| s.name.as_str()));
+                        p.weapons.push(WeaponSet { name: name.clone(), weapons, held });
+                        format!("Saved {name}")
+                    }
+                }
+            }
+            A::WeaponsUse(i) => {
+                let Some(s) = p.weapons.get(i) else { return };
+                Cmd::new(op::REMOVE_ALL_CHAR_WEAPONS).i(pchar).run();
+                for (ty, ammo) in &s.weapons {
+                    let Some((model, _)) = profiles::weapon(*ty) else { continue };
+                    game::load_model(model);
+                    if *ty == 39 {
+                        game::load_model(364); // detonator
+                    }
+                    let ammo = if profiles::uses_ammo(*ty) { (*ammo).clamp(1, 99_999) } else { 1 };
+                    Cmd::new(op::GIVE_WEAPON_TO_CHAR).i(pchar).i(*ty as i32).i(ammo as i32).run();
+                }
+                let held = if s.weapons.iter().any(|w| w.0 == s.held) && car.is_none() { s.held } else { 0 };
+                Cmd::new(op::SET_CURRENT_CHAR_WEAPON).i(pchar).i(held as i32).run();
+                self.menu.notify(format!("{} ready", s.name));
+                return;
+            }
+            A::WeaponsDelete(i) => {
+                if i >= p.weapons.len() {
+                    return;
+                }
+                format!("Deleted {}", p.weapons.remove(i).name)
+            }
+            A::OutfitSave(at) => {
+                let mut look = self.appearance.clone();
+                let mut base = "Outfit".to_string();
+                if let Some(c) = &look.custom {
+                    base = c.clone();
+                } else if unsafe { game::model(me) } == 0 {
+                    look.skin = CJ_SKIN;
+                    look.cj_desc = read_clothes_desc(me);
+                } else {
+                    look.skin = unsafe { game::model(me) };
+                    base = format!("Skin {}", look.skin);
+                }
+                match at {
+                    Some(i) => {
+                        let Some(o) = p.outfits.get_mut(i) else { return };
+                        o.look = look;
+                        format!("Updated {}", o.name)
+                    }
+                    None => {
+                        let name = profiles::free_name(&base, base == "Outfit", p.outfits.iter().map(|s| s.name.as_str()));
+                        p.outfits.push(Outfit { name: name.clone(), look });
+                        format!("Saved {name}")
+                    }
+                }
+            }
+            A::OutfitUse(i) => {
+                let Some(o) = p.outfits.get(i) else { return };
+                if car.is_some() {
+                    self.menu.notify("Get out of the vehicle first");
+                    return;
+                }
+                if o.look.custom.as_deref().is_some_and(|c| custom_model(c).is_none()) {
+                    self.menu.notify("That skin isn't installed");
+                    return;
+                }
+                let name = o.name.clone();
+                self.appearance = o.look.clone();
+                let weapons = unsafe { game::weapons(me) };
+                wear(&self.appearance);
+                // (changing model can drop them)
+                if let Some(me) = game::player_ped() {
+                    let left = unsafe { game::weapons(me) }.0;
+                    for (ty, ammo) in weapons.0.iter().filter(|w| w.0 != 0 && !left.iter().any(|l| l.0 == w.0)) {
+                        if let Some((model, _)) = profiles::weapon(*ty) {
+                            game::load_model(model);
+                            Cmd::new(op::GIVE_WEAPON_TO_CHAR).i(pchar).i(*ty as i32).i((*ammo).clamp(1, 99_999) as i32).run();
+                        }
+                    }
+                }
+                *self.net.current_appearance.lock().unwrap() = Some(self.appearance.clone());
+                self.net.send(ClientMsg::SetAppearance(self.appearance.clone()), true);
+                self.menu.notify(format!("Wearing {name}"));
+                return;
+            }
+            A::OutfitDelete(i) => {
+                if i >= p.outfits.len() {
+                    return;
+                }
+                format!("Deleted {}", p.outfits.remove(i).name)
+            }
+            _ => return,
+        };
+        let saved = profiles::save(p);
+        self.menu.notify(if saved { done } else { "Couldn't save it".into() });
     }
 
     /// Called while the game draws its HUD.
@@ -860,6 +991,7 @@ impl Sync {
                     self.menu.notify(format!("Deleted {}", g.name));
                 }
             }
+            A::WeaponsSave(_) | A::WeaponsUse(_) | A::WeaponsDelete(_) | A::OutfitSave(_) | A::OutfitUse(_) | A::OutfitDelete(_) => self.profile_action(a, pchar, me, car),
             A::Powers(on) => {
                 self.powers.set_enabled(on);
                 self.menu.notify(if on { "Powers ON: keys 1-4" } else { "Super powers off" });
@@ -2823,6 +2955,24 @@ fn custom_model(name: &str) -> Option<u16> {
         return None;
     }
     Some(model)
+}
+
+/// A saved look: CJ's exactly as he was, haircut and tattoos too.
+fn wear(look: &Appearance) {
+    let desc = look.cj_desc.as_ref().filter(|d| d.len() == 0x78 / 4 && look.skin == CJ_SKIN && look.custom.is_none());
+    let Some(d) = desc else { return apply_local_appearance(look) };
+    Cmd::new(op::SET_PLAYER_MODEL).i(0).i(0).run();
+    unsafe {
+        let pd = game::player_ped().map_or(0, |me| crate::mem::read::<usize>(me + game::PED_PLAYER_DATA));
+        let to = if pd > 0x10000 { crate::mem::read::<usize>(pd + 4) } else { 0 };
+        if to < 0x10000 {
+            return apply_local_appearance(look);
+        }
+        for (i, k) in d.iter().enumerate() {
+            crate::mem::write::<u32>(to + i * 4, *k);
+        }
+    }
+    Cmd::new(op::BUILD_PLAYER_MODEL).i(0).run();
 }
 
 fn apply_local_appearance(app: &Appearance) {

@@ -351,6 +351,16 @@ pub fn help_message(text: &str) {
 pub const PAD_AIM: usize = 0x0C; // RightShoulder1
 /// CPed weapon slots (CWeapon, 0x1C bytes each) and the active slot index.
 pub const PED_WEAPONS: usize = 0x5A0;
+pub const WEAPON_SLOTS: usize = 13;
+const PED_WEAPON_SLOT: usize = 0x718;
+
+/// Everything a ped carries, (type, ammo), and the type in hand.
+pub unsafe fn weapons(ped: usize) -> (Vec<(u8, u32)>, u8) {
+    let at = |slot: usize| ped + PED_WEAPONS + slot * 0x1C;
+    let all = (0..WEAPON_SLOTS).map(|s| (read::<u32>(at(s)).min(255) as u8, read::<u32>(at(s) + 0xC)));
+    let held = read::<u8>(ped + PED_WEAPON_SLOT) as usize;
+    (all.collect(), if held < WEAPON_SLOTS { read::<u32>(at(held)).min(255) as u8 } else { 0 })
+}
 pub const PED_ACTIVE_SLOT: usize = 0x718;
 /// CWeapon: +4 state (1 = firing), +8 ammo in clip, +0xC total ammo
 pub unsafe fn active_weapon(ped: usize) -> (u32, u32, u32) {
