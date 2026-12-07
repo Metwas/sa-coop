@@ -3,113 +3,10 @@
 use crate::theme;
 use eframe::egui::{self, Align, Align2, Color32, CursorIcon, FontId, Layout, Rect, RichText, Sense, Stroke, Vec2};
 use gamedata::handling::{self as h, Handling};
+use gamedata::handling_sheet::{preset, Slider, GROUPS, PRESETS};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
-
-struct Slider {
-    col: usize,
-    name: &'static str,
-    unit: &'static str,
-    range: (f32, f32),
-    step: f32,
-    help: &'static str,
-}
-
-const fn s(col: usize, name: &'static str, unit: &'static str, lo: f32, hi: f32, step: f32, help: &'static str) -> Slider {
-    Slider { col, name, unit, range: (lo, hi), step, help }
-}
-
-const ENGINE: [Slider; 4] = [
-    s(h::TOP_SPEED, "Top speed", "km/h", 40.0, 400.0, 1.0, "The most the engine can do"),
-    s(h::ACCEL, "Acceleration", "", 2.0, 80.0, 0.5, "How hard it pulls"),
-    s(h::INERTIA, "Throttle lag", "", 1.0, 80.0, 0.5, "Lower: power comes in faster"),
-    s(h::GEARS, "Gears", "", 1.0, 5.0, 1.0, ""),
-];
-const GRIP: [Slider; 3] = [
-    s(h::GRIP, "Grip", "", 0.2, 2.0, 0.01, "How well the tyres hold the road"),
-    s(h::GRIP_SLIDE, "Grip when sliding", "", 0.3, 1.2, 0.01, "Lower: harder to catch once it slides"),
-    s(h::GRIP_BIAS, "Grip balance", "", 0.3, 0.7, 0.005, "Higher: front tyres grip more, so the back slides out"),
-];
-const CONTROL: [Slider; 3] = [
-    s(h::STEERING, "Steering angle", "°", 10.0, 60.0, 0.5, "How far the wheels turn"),
-    s(h::BRAKES, "Brake power", "", 0.5, 30.0, 0.1, ""),
-    s(h::BRAKE_BIAS, "Brake balance", "", 0.0, 1.0, 0.01, "Higher: more at the front"),
-];
-const SUSPENSION: [Slider; 5] = [
-    s(h::SUSP_DOWN, "Ride height", "", -0.5, 0.1, 0.01, "Further left: sits higher"),
-    s(h::SPRING, "Stiffness", "", 0.3, 4.0, 0.05, "Lower: softer and bouncier"),
-    s(h::DAMPING, "Damping", "", 0.01, 0.6, 0.01, "Higher: settles faster"),
-    s(h::ANTI_DIVE, "Anti-dive", "", 0.0, 1.0, 0.01, "Keeps the nose up when braking"),
-    s(h::SUSP_BIAS, "Balance", "", 0.2, 0.8, 0.01, "Higher: front takes more of the load"),
-];
-const BODY: [Slider; 4] = [
-    s(h::MASS, "Weight", "kg", 100.0, 12_000.0, 10.0, "Cars already on the road keep theirs"),
-    s(h::DRAG, "Air drag", "", 0.0, 8.0, 0.05, "Lower: keeps its speed"),
-    s(h::CENTRE_Z, "Height of weight", "m", -1.0, 0.6, 0.01, "Lower: less likely to roll over"),
-    s(h::DAMAGE, "Crash damage", "x", 0.0, 2.0, 0.01, "Lower: tougher"),
-];
-const FINE: [Slider; 4] = [
-    s(h::TURN_MASS, "Turning weight", "", 200.0, 40_000.0, 50.0, "Higher: slower to spin or tumble"),
-    s(h::CENTRE_Y, "Weight forward/back", "m", -1.0, 1.0, 0.01, "Higher: towards the front"),
-    s(h::SUSP_UP, "Wheel travel up", "", 0.02, 0.8, 0.01, ""),
-    s(h::BUMP_DAMPING, "Damping on bumps", "", 0.0, 50.0, 0.5, ""),
-];
-
-const PRESETS: [(&str, &str); 6] = [
-    ("Standard", "As the game has it"),
-    ("Fast", "More power, speed and brakes"),
-    ("Drift", "Rear-wheel drive, loose back end, lots of steering"),
-    ("Grip", "Sticks to the road"),
-    ("Off-road", "Four-wheel drive and soft, tall suspension"),
-    ("Low", "Slammed and stiff"),
-];
-
-fn preset(i: usize, std: &Handling) -> Handling {
-    let mut x = std.clone();
-    let mul = |x: &mut Handling, col: usize, by: f32| x.set(col, std.get(col) * by);
-    match i {
-        1 => {
-            mul(&mut x, h::TOP_SPEED, 1.3);
-            mul(&mut x, h::ACCEL, 1.45);
-            mul(&mut x, h::BRAKES, 1.3);
-            mul(&mut x, h::GRIP, 1.1);
-            mul(&mut x, h::DRAG, 0.8);
-        }
-        2 => {
-            mul(&mut x, h::ACCEL, 1.35);
-            mul(&mut x, h::GRIP, 0.92);
-            x.set(h::GRIP_SLIDE, 0.72);
-            x.set(h::GRIP_BIAS, std.get(h::GRIP_BIAS) + 0.04);
-            x.set(h::STEERING, 48.0);
-            x.set(h::CENTRE_Z, std.get(h::CENTRE_Z).min(-0.2));
-            x.set_drive("R");
-        }
-        3 => {
-            mul(&mut x, h::GRIP, 1.35);
-            mul(&mut x, h::BRAKES, 1.4);
-            x.set(h::GRIP_SLIDE, std.get(h::GRIP_SLIDE).max(0.95));
-            x.set(h::CENTRE_Z, std.get(h::CENTRE_Z) - 0.12);
-            x.set(h::ANTI_DIVE, 0.5);
-        }
-        4 => {
-            mul(&mut x, h::GRIP, 1.2);
-            x.set(h::SUSP_DOWN, std.get(h::SUSP_DOWN) - 0.12);
-            x.set(h::SPRING, (std.get(h::SPRING) * 0.85).max(0.5));
-            x.set(h::CENTRE_Z, std.get(h::CENTRE_Z) - 0.2);
-            x.set_drive("4");
-            x.set_flag(h::OFFROAD, true);
-        }
-        5 => {
-            x.set(h::SUSP_DOWN, (std.get(h::SUSP_DOWN) + 0.1).min(std.get(h::SUSP_UP) - 0.05));
-            mul(&mut x, h::SPRING, 1.5);
-            mul(&mut x, h::DAMPING, 1.3);
-            x.set(h::CENTRE_Z, std.get(h::CENTRE_Z) - 0.1);
-        }
-        _ => {}
-    }
-    x
-}
 
 #[derive(Default)]
 pub struct Editor {
@@ -217,34 +114,31 @@ impl Editor {
         });
         ui.add_space(4.0);
 
-        group(ui, "Engine", |ui| {
-            sliders(ui, &ENGINE, e, &std);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Drive").weak());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for (d, name) in [("4", "All"), ("R", "Rear"), ("F", "Front")] {
-                        if chip(ui, e.drive() == d, name).clicked() {
-                            e.set_drive(d);
+        for (i, (name, list)) in GROUPS[..GROUPS.len() - 1].iter().enumerate() {
+            group(ui, name, |ui| {
+                sliders(ui, list, e, &std);
+                if i > 0 {
+                    return;
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Drive").weak());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (d, name) in [("4", "All"), ("R", "Rear"), ("F", "Front")] {
+                            if chip(ui, e.drive() == d, name).clicked() {
+                                e.set_drive(d);
+                            }
                         }
-                    }
+                    });
                 });
             });
-        });
-        group(ui, "Grip", |ui| sliders(ui, &GRIP, e, &std));
-        group(ui, "Steering and brakes", |ui| sliders(ui, &CONTROL, e, &std));
-        group(ui, "Suspension", |ui| sliders(ui, &SUSPENSION, e, &std));
-        // the wheels can't hang above where they're pushed up to
-        if e.get(h::SUSP_UP) < e.get(h::SUSP_DOWN) + 0.05 && e.get(h::SUSP_UP) != std.get(h::SUSP_UP) {
-            e.set(h::SUSP_UP, e.get(h::SUSP_DOWN) + 0.05);
         }
-        group(ui, "Body", |ui| sliders(ui, &BODY, e, &std));
         if chip(ui, self.fine, if self.fine { "Less" } else { "More settings" }).clicked() {
             self.fine = !self.fine;
         }
         if self.fine {
             group(ui, "More", |ui| {
-                sliders(ui, &FINE, e, &std);
+                sliders(ui, GROUPS[GROUPS.len() - 1].1, e, &std);
                 let mut off = e.flags() & h::OFFROAD != 0;
                 if ui.checkbox(&mut off, "Good off-road").changed() {
                     e.set_flag(h::OFFROAD, off);
@@ -354,8 +248,7 @@ fn slider(ui: &mut egui::Ui, s: &Slider, e: &mut Handling, std: &Handling) {
     let (was, usual) = (e.get(s.col), std.get(s.col));
     let mut v = was;
     let changed = (v - usual).abs() > 0.00005;
-    // trucks and boats go past what suits a car
-    let (lo, hi) = (s.range.0.min(usual).min(was), s.range.1.max(usual).max(was));
+    let (lo, hi) = s.bounds(usual, was);
     let digits = if s.step >= 1.0 { 0 } else if s.step >= 0.05 { 1 + (s.step < 0.1) as usize } else { 2 + (s.step < 0.01) as usize };
     ui.horizontal(|ui| {
         let name = RichText::new(s.name).color(if changed { theme::ACCENT } else { ui.visuals().text_color().gamma_multiply(0.75) });
@@ -395,7 +288,7 @@ fn slider(ui: &mut egui::Ui, s: &Slider, e: &mut Handling, std: &Handling) {
     let r = if resp.hovered() || resp.dragged() { 8.0 } else { 7.0 };
     p.circle(egui::pos2(x(v), rail.center().y), r, Color32::WHITE, Stroke::new(2.0, theme::ACCENT));
     if v != was {
-        e.set(s.col, v);
+        s.set(e, std, v);
     }
 }
 

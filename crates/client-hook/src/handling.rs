@@ -30,7 +30,7 @@ pub fn instead(name: &str) -> Option<*const c_char> {
 pub fn watch() {
     static SEEN: Mutex<Option<(Instant, Option<SystemTime>)>> = Mutex::new(None);
     let Ok(mut seen) = SEEN.try_lock() else { return };
-    if seen.is_some_and(|s| s.0.elapsed() < Duration::from_secs(1)) {
+    if seen.is_some_and(|s| s.0.elapsed() < Duration::from_millis(400)) {
         return;
     }
     let time = FILE.get().and_then(|f| f.metadata().ok()?.modified().ok());

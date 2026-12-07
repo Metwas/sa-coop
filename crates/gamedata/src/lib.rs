@@ -5,6 +5,7 @@
 pub mod model;
 pub mod shared;
 pub mod handling;
+pub mod handling_sheet;
 pub mod mods;
 pub mod skins;
 pub mod sounds;

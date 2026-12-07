@@ -217,7 +217,7 @@ pub fn stock(root: &Path) -> BTreeMap<String, Handling> {
     read(&root.join("data/handling.cfg")).map(|t| parse(&t)).unwrap_or_default()
 }
 
-type All = BTreeMap<String, Handling>;
+pub type All = BTreeMap<String, Handling>;
 
 /// What's in `text` that differs from the game's. Lines for vehicles the game
 /// hasn't got are for `only`, if that's the only line there is.
@@ -355,6 +355,18 @@ fn merge(stock: &str, with: &All) -> String {
         out += "\r\n";
     }
     out
+}
+
+/// What the game's using for one vehicle.
+pub fn in_use(root: &Path, stock: &All, id: &str) -> Option<Handling> {
+    read(&root.join(MERGED)).and_then(|t| parse(&t).remove(id)).or_else(|| stock.get(id).cloned())
+}
+
+/// Change just one vehicle's in the file for the game.
+pub fn use_now(root: &Path, h: &Handling) -> io::Result<()> {
+    let file = root.join(MERGED);
+    let text = read(&file).or_else(|| read(&root.join("data/handling.cfg"))).ok_or(io::ErrorKind::NotFound)?;
+    write(&file, &merge(&text, &All::from([(h.id.clone(), h.clone())])))
 }
 
 /// Put everyone's into the file for the game. Fine while it's running.

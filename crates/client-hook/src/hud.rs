@@ -304,7 +304,9 @@ impl Anim {
                 text(x + pad + 32.0 * k, mid, 21.0 * k, 1, Align::Left, TEXT.fade(a), s);
             }
             None => {
-                text(x + pad + 14.0 * k, mid, 19.0 * k, 1, Align::Left, DIM.fade(a), "Enter select    Backspace back");
+                let sliding = v.rows.get(v.cursor - v.first).is_some_and(|r| matches!(r.kind, RowKind::Slider(..)));
+                let help = if sliding { "Left / Right change    Enter standard" } else { "Enter select    Backspace back" };
+                text(x + pad + 14.0 * k, mid, 19.0 * k, 1, Align::Left, DIM.fade(a), help);
                 text(right, mid, 19.0 * k, 1, Align::Right, DIM.fade(a), "F7 close");
             }
         }
@@ -321,7 +323,9 @@ impl Anim {
             x += 34.0 * k;
         }
         let label: String = r.label.chars().take(34).collect();
+        let y = if matches!(r.kind, RowKind::Slider(..)) { y - 5.0 * k } else { y };
         text(x, y, 23.5 * k, 1, Align::Left, ink, &label);
+        text(right, y, 21.0 * k, 1, Align::Right, ink, &r.value);
         match r.kind {
             RowKind::Sub => {
                 // a chevron
@@ -350,6 +354,12 @@ impl Anim {
                     let i = 4.0 * k;
                     round(right - d + i, y - d / 2.0 + i, d - 2.0 * i, d - 2.0 * i, d / 2.0, edge.fade(a));
                 }
+            }
+            RowKind::Slider(at, usual) => {
+                let (w, top) = (right - x, y + 14.0 * k);
+                round(x, top, w, 4.0 * k, 2.0 * k, Rgba(255, 255, 255, 40).mix(Rgba(0, 0, 0, 70), near).fade(a));
+                round(x, top, (w * at).max(4.0 * k), 4.0 * k, 2.0 * k, ACCENT.mix(BLACK, near * 2.0).fade(a));
+                rect(x + w * usual - k, top - 3.0 * k, 2.0 * k, 10.0 * k, Rgba(255, 255, 255, 200).mix(BLACK, near * 2.0).fade(a));
             }
             RowKind::Action | RowKind::Info => {}
         }

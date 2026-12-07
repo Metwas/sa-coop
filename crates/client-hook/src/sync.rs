@@ -186,6 +186,15 @@ pub struct Sync {
     /// saved weapon sets and outfits; None: the file can't be read
     profiles: Option<crate::profiles::Profiles>,
     profiles_shown: bool,
+    game_root: std::path::PathBuf,
+    /// model -> its name in handling.cfg
+    handling_ids: HashMap<u16, String>,
+    stock_handling: gamedata::handling::All,
+    /// the handling on show: model, and as it's been changed
+    handling: Option<(u16, gamedata::handling::Handling)>,
+    /// changed but not yet saved, and since when
+    handling_dirty: Option<Instant>,
+    handling_shown: bool,
     garage_page: Option<(bool, usize)>,
     menu_ped_info: HashMap<Handle, (u16, u16)>,
     next_owned_id: u16,
@@ -304,8 +313,9 @@ impl Sync {
         let skin_names: Vec<String> = skins.iter().map(|(n, _)| n.clone()).collect();
         crate::log!("custom skins: {:?}", skin_names);
         let _ = SKINS.set(skins);
+        let vehicle_list = install.vehicles().unwrap_or_default();
         let vehicle_models: HashMap<u16, (String, String)> =
-            install.vehicles().unwrap_or_default().into_iter().map(|v| (v.id, (v.name.to_ascii_lowercase(), v.kind.to_ascii_lowercase()))).collect();
+            vehicle_list.iter().map(|v| (v.id, (v.name.to_ascii_lowercase(), v.kind.to_ascii_lowercase()))).collect();
         crate::log!("mod menu: {} skins, {} clothing items, {} tuning parts (F7)", peds.len(), clothes.len(), tuning_data.parts.len());
         Sync {
             net,
@@ -344,6 +354,12 @@ impl Sync {
             garage_fresh: false,
             profiles: None,
             profiles_shown: false,
+            handling_ids: vehicle_list.iter().map(|v| (v.id, v.handling.to_ascii_uppercase())).collect(),
+            stock_handling: gamedata::handling::stock(&install.root),
+            game_root: install.root.clone(),
+            handling: None,
+            handling_dirty: None,
+            handling_shown: false,
             car_ammo: (0, 0, 0),
             was_on_mission: false,
             chat: None,
@@ -687,6 +703,7 @@ impl Sync {
 
     fn update_menu(&mut self, pchar: Handle, me: usize, car: Option<Handle>) {
         self.refresh_tuning_page(car);
+        self.refresh_handling_page(car);
         if self.menu.open && !self.garage_fresh {
             // the launcher adds cars to the same file
             self.garage = load_garage();
@@ -711,7 +728,9 @@ impl Sync {
         crate::MENU_OPEN.store(self.menu.open, Ordering::Relaxed);
         crate::CHAT_OPEN.store(self.chat.is_some(), Ordering::Relaxed);
         if let Some(a) = action {
-            crate::log!("menu: {a:?}");
+            if !matches!(a, crate::menu::Action::HandlingMove(..)) {
+                crate::log!("menu: {a:?}");
+            }
             self.run_menu_action(a, pchar, me, car);
         }
         if self.menu.open {
@@ -719,6 +738,82 @@ impl Sync {
         } else {
             self.menu_seen = None;
         }
+    }
+
+    fn refresh_handling_page(&mut self, car: Option<Handle>) {
+        use gamedata::handling as hd;
+        // the game reads the new one shortly after it's written
+        if self.handling_dirty.is_some_and(|t| t.elapsed() > Duration::from_millis(350)) {
+            self.save_handling();
+        }
+        if !self.menu.open {
+            self.save_handling();
+            self.handling_shown = false;
+            return;
+        }
+        let model = car.and_then(game::vehicle_ptr).map(|p| unsafe { game::model(p) });
+        if self.handling_shown && model == self.handling.as_ref().map(|h| h.0) {
+            return;
+        }
+        if model != self.handling.as_ref().map(|h| h.0) {
+            self.save_handling();
+            self.handling = None;
+        }
+        if self.handling_dirty.is_none() {
+            let id = model.and_then(|m| Some((m, self.handling_ids.get(&m)?)));
+            self.handling = id.and_then(|(m, id)| Some((m, hd::in_use(&self.game_root, &self.stock_handling, id)?)));
+        }
+        // (one whose handling can't be found looks like being on foot)
+        self.handling_shown = model.is_none() || self.handling.is_some();
+        self.show_handling();
+    }
+
+    fn show_handling(&mut self) {
+        let name = self.handling.as_ref().map(|h| self.model_info(h.0).0).unwrap_or_default();
+        let shown = self.handling.as_ref().and_then(|(_, x)| Some((name.as_str(), x, self.stock_handling.get(&x.id)?)));
+        self.menu.set_page(crate::menu::HANDLING_LABEL, crate::menu::handling_items(shown));
+    }
+
+    fn save_handling(&mut self) {
+        use gamedata::handling as hd;
+        if self.handling_dirty.take().is_none() {
+            return;
+        }
+        let Some((_, x)) = &self.handling else { return };
+        let standard = self.stock_handling.get(&x.id).is_some_and(|s| s.same(x));
+        let kept = if standard { hd::remove(&self.game_root, &x.id) } else { hd::save(&self.game_root, x) };
+        if let Err(e) = kept.and_then(|_| hd::use_now(&self.game_root, x)) {
+            crate::log!("handling: couldn't save: {e}");
+            self.menu.notify("Couldn't save the handling");
+        }
+    }
+
+    fn handling_action(&mut self, a: crate::menu::Action) {
+        use crate::menu::Action as A;
+        use gamedata::handling_sheet::{preset, GROUPS, PRESETS};
+        let Some((_, x)) = &mut self.handling else { return };
+        let Some(std) = self.stock_handling.get(&x.id) else { return };
+        match a {
+            A::HandlingPreset(i) => {
+                *x = preset(i, std);
+                self.menu.notify(format!("{} handling", PRESETS.get(i).map_or("", |p| p.0)));
+            }
+            A::HandlingDrive(d) => x.set_drive(d),
+            A::HandlingMove(g, i, way) => {
+                let Some(s) = GROUPS.get(g).and_then(|g| g.1.get(i)) else { return };
+                match way {
+                    Some(up) => s.nudge(x, std, up),
+                    None => s.set(x, std, std.get(s.col)),
+                }
+            }
+            A::HandlingReset => {
+                *x = std.clone();
+                self.menu.notify("Standard handling");
+            }
+            _ => return,
+        }
+        self.handling_dirty = Some(Instant::now());
+        self.show_handling();
     }
 
     /// Saving and using weapon sets and outfits.
@@ -991,6 +1086,7 @@ impl Sync {
                     self.menu.notify(format!("Deleted {}", g.name));
                 }
             }
+            A::HandlingPreset(_) | A::HandlingDrive(_) | A::HandlingMove(..) | A::HandlingReset => self.handling_action(a),
             A::WeaponsSave(_) | A::WeaponsUse(_) | A::WeaponsDelete(_) | A::OutfitSave(_) | A::OutfitUse(_) | A::OutfitDelete(_) => self.profile_action(a, pchar, me, car),
             A::Powers(on) => {
                 self.powers.set_enabled(on);

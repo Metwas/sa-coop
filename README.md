@@ -159,6 +159,8 @@ They're picked up whenever you start the game from the launcher, and shared thro
 
 Vehicles tab, pick a vehicle, **Handling**. Start from a preset or move the sliders (the tick is the standard value), then Save. It works straight away, even in a running game; weight changes need a fresh vehicle.
 
+It's also in the in-game menu (F7, Handling) for the vehicle you're in: left and right to change, Enter for the standard value. That saves by itself.
+
 To use someone else's: **Upload file** (a handling.cfg, or a .txt with handling lines in it), drop it on the window, or paste the line. Handling that comes in a vehicle mod's folder or archive is used too. Yours is saved in `<game>/sa-coop/handling/` and shared through the server; where both players have changed the same vehicle, each keeps their own. The game's own handling.cfg is never changed.
 
 ## Other mods

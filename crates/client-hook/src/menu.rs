@@ -39,6 +39,12 @@ pub enum Action {
     GarageSave,
     GarageSpawn(usize),
     GarageDelete(usize),
+    // ---- handling of the vehicle you're in
+    HandlingPreset(usize),
+    HandlingDrive(&'static str),
+    /// which slider (group, row), and up, down or standard
+    HandlingMove(usize, usize, Option<bool>),
+    HandlingReset,
     // ---- saved sets (None: a new one)
     WeaponsSave(Option<usize>),
     WeaponsUse(usize),
@@ -46,6 +52,37 @@ pub enum Action {
     OutfitSave(Option<usize>),
     OutfitUse(usize),
     OutfitDelete(usize),
+}
+
+pub const HANDLING_LABEL: &str = "Handling";
+
+/// The handling page. `h`: the vehicle's name, its handling, and standard.
+pub fn handling_items(h: Option<(&str, &gamedata::handling::Handling, &gamedata::handling::Handling)>) -> Vec<Item> {
+    use gamedata::handling_sheet::{preset, GROUPS, PRESETS};
+    let Some((name, x, std)) = h else {
+        return vec![act("Get in a vehicle", Action::Noop)];
+    };
+    let mut out = vec![act(name, Action::Noop)];
+    let presets = PRESETS.iter().enumerate().map(|(i, p)| act(&mark(x.same(&preset(i, std)), p.0), Action::HandlingPreset(i)));
+    out.push(sub("Presets", presets.collect()));
+    for (g, (name, list)) in GROUPS.iter().enumerate() {
+        let mut page: Vec<Item> = list
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let (now, usual) = (x.get(s.col), std.get(s.col));
+                let (lo, hi) = s.bounds(usual, now);
+                let along = |v: f32| ((v - lo) / (hi - lo).max(0.0001)).clamp(0.0, 1.0);
+                Item { label: s.name.into(), kind: Kind::Slide { at: along(now), usual: along(usual), value: s.text(now), id: (g, i) } }
+            })
+            .collect();
+        if g == 0 {
+            page.extend([("F", "Front-wheel drive"), ("R", "Rear-wheel drive"), ("4", "All-wheel drive")].map(|(d, n)| act(&mark(x.drive() == d, n), Action::HandlingDrive(d))));
+        }
+        out.push(sub(name, page));
+    }
+    out.push(act("Reset to standard", Action::HandlingReset));
+    out
 }
 
 pub const SETS_LABEL: &str = "Saved sets & outfits";
@@ -156,6 +193,8 @@ enum Kind {
     Act(Action),
     ToggleGod,
     TogglePowers,
+    /// 0..1 along, where standard is, and which one
+    Slide { at: f32, usual: f32, value: String, id: (usize, usize) },
 }
 
 pub struct Item {
@@ -194,10 +233,14 @@ pub enum RowKind {
     Tick(bool),
     /// a car colour
     Colour(u8, bool),
+    /// how far along, and where standard is
+    Slider(f32, f32),
 }
 
 pub struct Row {
     pub label: String,
+    /// at the other end
+    pub value: String,
     pub kind: RowKind,
 }
 
@@ -295,12 +338,13 @@ impl Menu {
     /// Edge-triggered key presses, with auto-repeat for held arrows.
     fn pressed(&mut self, key_down: &dyn Fn(i32) -> bool) -> [bool; KEYS.len()] {
         let mut out = [false; KEYS.len()];
+        let sliding = self.open && self.slider().is_some();
         for (i, &k) in KEYS.iter().enumerate() {
             let d = key_down(k);
             if d && !self.prev[i] {
                 out[i] = true;
                 self.held_since[i] = Some(Instant::now());
-            } else if d && (k == VK_UP || k == VK_DOWN) {
+            } else if d && (k == VK_UP || k == VK_DOWN || sliding && (k == VK_LEFT || k == VK_RIGHT)) {
                 if let Some(t) = self.held_since[i] {
                     if t.elapsed() > Duration::from_millis(400) && self.last_repeat.elapsed() > Duration::from_millis(70) {
                         out[i] = true;
@@ -313,6 +357,14 @@ impl Menu {
             self.prev[i] = d;
         }
         out
+    }
+
+    /// The slider the cursor's on.
+    fn slider(&self) -> Option<(usize, usize)> {
+        match &self.list().get(self.cursor)?.kind {
+            Kind::Slide { id, .. } => Some(*id),
+            _ => None,
+        }
     }
 
     /// Process input; returns an action to perform, if any.
@@ -333,6 +385,9 @@ impl Menu {
         if down {
             self.cursor = (self.cursor + 1) % n;
         }
+        if let Some((g, i)) = self.slider().filter(|_| !back && (left || right || enter)) {
+            return Some(Action::HandlingMove(g, i, if enter { None } else { Some(right) }));
+        }
         if back || left {
             match self.stack.pop() {
                 Some(i) => self.cursor = i,
@@ -351,6 +406,7 @@ impl Menu {
                 Kind::Act(a) => Some(Some(a.clone())),
                 Kind::ToggleGod => Some(Some(Action::GodMode(!god))),
                 Kind::TogglePowers => Some(Some(Action::Powers(!self.powers))),
+                Kind::Slide { .. } => None,
             };
             match result {
                 Some(None) => {
@@ -379,6 +435,7 @@ impl Menu {
             let ticked = it.label.strip_prefix("[x] ").map(|l| (true, l)).or(it.label.strip_prefix("[ ] ").map(|l| (false, l)));
             let kind = match (&it.kind, ticked) {
                 (Kind::Sub(_), _) => RowKind::Sub,
+                (Kind::Slide { at, usual, .. }, _) => RowKind::Slider(*at, *usual),
                 (Kind::ToggleGod, _) => RowKind::Switch(self.god),
                 (Kind::TogglePowers, _) => RowKind::Switch(self.powers),
                 (Kind::Act(Action::BulletproofTyres(_) | Action::CarArmour(_)), Some((on, _))) => RowKind::Switch(on),
@@ -387,7 +444,7 @@ impl Menu {
                 (Kind::Act(Action::Noop), _) => RowKind::Info,
                 _ => RowKind::Action,
             };
-            Row { label: ticked.map_or(it.label.as_str(), |t| t.1).trim_matches(['-', ' ']).to_string(), kind }
+            Row { label: ticked.map_or(it.label.as_str(), |t| t.1).trim_matches(['-', ' ']).to_string(), value: if let Kind::Slide { value, .. } = &it.kind { value.clone() } else { String::new() }, kind }
         });
         let status = self.status.as_ref().filter(|(_, at)| at.elapsed() < Duration::from_secs(3)).map(|s| s.0.clone());
         let mut path = vec!["SA CO-OP".to_string()];
@@ -509,7 +566,7 @@ fn build(peds: &[(u16, String)], clothes: &[(u8, String, String, String)], skins
         ],
     );
 
-    vec![player, powers, sub("Clothes (CJ)", clothes_menu), weapons, vehicles, sub(TUNING_LABEL, tuning_items(None)), sub(GARAGE_LABEL, garage_items(&[], false)), sub(SETS_LABEL, vec![act("Nothing saved", Action::Noop)]), spawn, world]
+    vec![player, powers, sub("Clothes (CJ)", clothes_menu), weapons, vehicles, sub(TUNING_LABEL, tuning_items(None)), sub(HANDLING_LABEL, handling_items(None)), sub(GARAGE_LABEL, garage_items(&[], false)), sub(SETS_LABEL, vec![act("Nothing saved", Action::Noop)]), spawn, world]
 }
 
 #[cfg(test)]
@@ -587,6 +644,27 @@ mod tests {
         m.stack = vec![tune_idx, 3, 2];
         m.set_tuning(tuning_items(None));
         check(&m);
+    }
+
+    #[test]
+    fn sliders_move_and_dont_leave_the_page() {
+        let Some(root) = gamedata::GameInstall::guess() else { return };
+        let std = gamedata::handling::stock(std::path::Path::new(&root)).remove("INFERNUS").unwrap();
+        let mut m = Menu::new(&[], &[], &[]);
+        m.set_page(HANDLING_LABEL, handling_items(Some(("infernus", &std, &std))));
+        m.open = true;
+        m.stack = vec![m.root.iter().position(|i| i.label == HANDLING_LABEL).unwrap(), 2];
+        assert_eq!(m.view().title, "Engine");
+        check(&m);
+        for (k, want) in [(VK_LEFT, Some(false)), (VK_RIGHT, Some(true)), (VK_RETURN, None)] {
+            let a = m.tick(&|v| v == k);
+            assert!(matches!(a, Some(Action::HandlingMove(0, 0, w)) if w == want), "{a:?}");
+            m.tick(&|_| false);
+        }
+        assert_eq!(m.stack.len(), 2);
+        m.cursor = 4; // a tick box: left still goes back
+        m.tick(&|v| v == VK_LEFT);
+        assert_eq!(m.stack.len(), 1);
     }
 
     fn check(m: &Menu) {
