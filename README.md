@@ -161,6 +161,12 @@ Vehicles tab, pick a vehicle, **Handling**. Start from a preset or move the slid
 
 To use someone else's: **Upload file** (a handling.cfg, or a .txt with handling lines in it), drop it on the window, or paste the line. Handling that comes in a vehicle mod's folder or archive is used too. Yours is saved in `<game>/sa-coop/handling/` and shared through the server; where both players have changed the same vehicle, each keeps their own. The game's own handling.cfg is never changed.
 
+## Other mods
+
+The **Mods** tab takes any mod that replaces the game's files: weapons, people, textures, HUD, animations, sounds, game data. Drop in the archive, folder or files, however they're laid out. They live in `<game>/sa-coop/mods/`, one folder each; where two change the same file, the higher one wins. Changes show the next time the game starts from the launcher. The game's own files aren't touched, and these mods aren't shared through the server.
+
+`.asi` plugins run only if you tick them: they're programs, and some won't get on with co-op. Not supported: CLEO scripts, new CJ clothes, mods that add things rather than replace them (new maps), and changes to `gta.dat`.
+
 ## Frame rate
 
 The launcher limits the game to 60 frames a second. Its physics goes wrong above that: cars skid as if their brakes were on. You can turn this off in Settings.

@@ -586,6 +586,11 @@ impl Server {
                 self.send(target, ServerMsg::PlayerHit { from: pid, damage, weapon }, true);
             }
             ClientMsg::VehicleDamage { vehicle, damage } => {
+                // traffic: someone's hit it
+                if let Some(a) = self.vehicles.get_mut(&vehicle).and_then(|v| v.traffic.as_mut()) {
+                    a.stunned = 3.5;
+                    return;
+                }
                 let Some(owner) = self.vehicles.get(&vehicle).and_then(|v| v.owner) else { return };
                 if owner != pid && (0.0..=2000.0).contains(&damage) {
                     self.send(owner, ServerMsg::VehicleDamage { vehicle, damage }, true);

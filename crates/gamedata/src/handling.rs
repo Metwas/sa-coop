@@ -258,6 +258,9 @@ fn texts_in(dir: &Path) -> Vec<PathBuf> {
 /// The player's own: what they've saved, and what came with their mods.
 pub fn own(root: &Path, stock: &All, mods: &[VehicleMod], vehicles: &[VehicleModel]) -> All {
     let mut out = All::new();
+    for t in crate::mods::handling(&crate::mods::scan(root)).iter().filter_map(|p| read(p)) {
+        out.extend(changes(&t, stock, None));
+    }
     for m in mods.iter().filter(|m| m.usable() && m.shared_by.is_none()) {
         let Some(v) = vehicles.iter().find(|v| m.replaces.as_ref().is_some_and(|r| r.eq_ignore_ascii_case(&v.name))) else { continue };
         let Some(dir) = m.sound_folder(root) else { continue };

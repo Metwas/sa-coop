@@ -16,6 +16,7 @@ mod net;
 mod powers;
 mod menu;
 mod sounds;
+mod swaps;
 mod sync;
 mod vehicle_mods;
 mod wheels;
@@ -297,6 +298,7 @@ fn init(hinst: *mut c_void) {
     vehicle_mods::install(&dir.join("vehicles.img"));
     if let Some(root) = dir.parent() {
         sounds::install(root);
+        swaps::install(root);
     }
 
     let net = net::start(cfg.server.clone(), cfg.name.clone(), cfg.appearance.clone());

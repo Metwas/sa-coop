@@ -116,6 +116,12 @@ struct NetVehicle {
     ai_time: Instant,
     ai_target: Vec3,
     waypoints: Vec<Vec3>,
+    /// traffic: the speed we gave it last frame
+    given: Option<Vec3>,
+    /// traffic that's been hit: when it may drive on, and when that began
+    knocked: Option<(Instant, Instant)>,
+    told: Instant,
+    health: f32,
     tuning: protocol::Tuning,
     /// what's actually on the local car (None = nothing applied yet)
     applied: Option<(Handle, protocol::Tuning, [u8; 2])>,
@@ -1197,6 +1203,10 @@ impl Sync {
                         passengers: vec![],
                         ai_time: now - Duration::from_secs(10),
                         ai_target: Vec3::ZERO,
+            given: None,
+            knocked: None,
+            told: Instant::now(),
+            health: 1000.0,
                 waypoints: vec![],
                 tuning: Default::default(),
                 applied: None,
@@ -1346,6 +1356,10 @@ impl Sync {
                 passengers: info.passengers,
                 ai_time: Instant::now(),
                 ai_target: Vec3::ZERO,
+            given: None,
+            knocked: None,
+            told: Instant::now(),
+            health: 1000.0,
                 waypoints: vec![],
                 tuning: info.tuning.clone(),
                 applied: None,
@@ -1375,6 +1389,10 @@ impl Sync {
             passengers: vec![],
             ai_time: Instant::now(),
             ai_target: Vec3::ZERO,
+            given: None,
+            knocked: None,
+            told: Instant::now(),
+            health: 1000.0,
                 waypoints: vec![],
                 tuning: Default::default(),
                 applied: None,
@@ -2578,6 +2596,9 @@ impl Sync {
         let my_vehicle = self.my_seat.map(|(v, _)| v);
         let dt = self.tune_time.elapsed().as_secs_f32().min(0.1);
         self.tune_time = Instant::now();
+        // traffic keeping to its lane: cars like that don't knock each other about
+        let calm: Vec<usize> = self.vehicles.values().filter(|v| v.traffic && v.knocked.is_none()).filter_map(|v| veh_valid(v.handle).map(|x| x.1)).collect();
+        let wrecks: Vec<Vec3> = self.vehicles.values().filter(|v| v.knocked.is_some()).filter_map(|v| veh_valid(v.handle).map(|x| unsafe { game::position(x.1) })).collect();
         let mut remove = vec![];
         let ids: Vec<VehicleId> = self.vehicles.keys().copied().collect();
         for id in ids {
@@ -2607,8 +2628,7 @@ impl Sync {
                         v.spawned_by_us = v.handle.is_some();
                         if v.traffic {
                             if let Some(h) = v.handle {
-                                // Crash damage is what made AI traffic blow up; bullets/explosions still hurt.
-                                Cmd::new(op::SET_CAR_PROOFS).i(h).b(false).b(false).b(false).b(true).b(false).run();
+                                (v.given, v.knocked, v.health) = (None, None, 1000.0);
                                 let npc = Cmd::new(op::CREATE_CHAR_INSIDE_CAR).i(h).i(game::PEDTYPE_CIVMALE).i(v.driver_model as i32).out(0).run().handle(0);
                                 game::release_model(v.driver_model);
                                 game::release_model(v.model);
@@ -2650,7 +2670,15 @@ impl Sync {
                     }
                     unsafe {
                         if v.traffic {
-                            steer_traffic(v, h, ptr, my_pos, dt);
+                            // pull up behind a crash
+                            let wait = v.knocked.is_none() && wreck_ahead(ptr, &wrecks);
+                            if (traffic_hit(v, ptr, &calm) || wait) && v.told.elapsed() > Duration::from_secs(1) {
+                                v.told = Instant::now();
+                                self.net.send(ClientMsg::VehicleDamage { vehicle: id, damage: 0.0 }, true);
+                            }
+                            if v.knocked.is_none() {
+                                steer_traffic(v, h, ptr, my_pos, dt, wait);
+                            }
                         } else if player_driver {
                             steer_remote_vehicle(v, h, ptr);
                         } else if v.owner.is_some() && !v.timeline.is_empty() {
@@ -3477,7 +3505,61 @@ fn walk_path(path: &[Vec3], mut dist: f32) -> Vec3 {
     *path.last().unwrap()
 }
 
-unsafe fn steer_traffic(v: &mut NetVehicle, h: Handle, ptr: usize, my_pos: Vec3, dt: f32) {
+unsafe fn wreck_ahead(ptr: usize, wrecks: &[Vec3]) -> bool {
+    let (p, f, speed) = (game::position(ptr), game::forward(ptr), game::velocity(ptr).length_2d());
+    wrecks.iter().any(|w| {
+        let d = *w - p;
+        let (along, aside) = (d.x * f.x + d.y * f.y, d.x * f.y - d.y * f.x);
+        (1.0..8.0 + speed * speed / 20.0).contains(&along) && aside.abs() < 2.4 && d.z.abs() < 3.0
+    })
+}
+
+/// A traffic car that something has run into is left to the game's physics for
+/// a bit, so it's shoved, spun and dented like any other. True: just been hit.
+unsafe fn traffic_hit(v: &mut NetVehicle, ptr: usize, calm: &[usize]) -> bool {
+    let now = Instant::now();
+    let vel = game::velocity(ptr);
+    let by: usize = crate::mem::read(ptr + game::PHYS_HIT_BY);
+    let by_car = by != 0 && crate::mem::read::<u8>(by + game::ENT_TYPE) & 7 == game::TYPE_VEHICLE;
+    // how much the crash changed its speed (while we're steering it)
+    let jolt = v.given.take().map_or(0.0, |g| (vel - g).length_2d());
+    let hit = if by_car && calm.contains(&by) {
+        jolt > 5.0
+    } else if by_car {
+        jolt > 0.3 || v.knocked.is_some()
+    } else {
+        by == 0 && jolt > 3.5 // an explosion, say
+    };
+    // A bad crash wrecks it, but only being shot or blown up sets it alight.
+    let health: f32 = crate::mem::read(ptr + game::VEH_HEALTH);
+    if by != 0 && health < 400.0 && v.health > health {
+        crate::mem::write(ptr + game::VEH_HEALTH, v.health.min(400.0));
+    }
+    v.health = crate::mem::read(ptr + game::VEH_HEALTH);
+    if hit {
+        if v.knocked.is_none() {
+            crate::log!("traffic hit: {jolt:.1} m/s");
+        }
+        let since = v.knocked.map_or(now, |k| k.1);
+        let rest = Duration::from_secs_f32((1.5 + jolt * 0.25).min(3.5));
+        let until = v.knocked.map_or(now + rest, |k| k.0.max(now + Duration::from_millis(1200)));
+        v.knocked = Some((until, since));
+        game::set_status(ptr, game::STATUS_PLAYER_REMOTE);
+    }
+    if let Some((until, since)) = v.knocked {
+        // the driver's shaken: no pedals until it's nearly stopped
+        crate::mem::write::<f32>(ptr + game::VEH_GAS, 0.0);
+        crate::mem::write::<f32>(ptr + game::VEH_BRAKE, if vel.length_2d() < 1.5 && now > until { 0.5 } else { 0.0 });
+        game::set_drive_flags(ptr, false);
+        let still = vel.length_2d() < 3.0;
+        if now > until && (still || now - since > Duration::from_secs(8)) {
+            v.knocked = None;
+        }
+    }
+    hit
+}
+
+unsafe fn steer_traffic(v: &mut NetVehicle, h: Handle, ptr: usize, my_pos: Vec3, dt: f32, wait: bool) {
     let age = v.target_time.elapsed().as_secs_f32().min(1.0);
     let (dx, dy) = dir_from_heading(v.heading);
     let dir = Vec3::new(dx, dy, 0.0);
@@ -3525,7 +3607,15 @@ unsafe fn steer_traffic(v: &mut NetVehicle, h: Handle, ptr: usize, my_pos: Vec3,
     let (_, cf, cu) = game::rotation(ptr);
     let cf2 = Vec3::new(cf.x, cf.y, 0.0).normalized();
     let turn = 1.0 - 0.8f32.powf(dt * 60.0); // the same at any frame rate
-    let blend = (cf2 + (fwd2 - cf2) * turn).normalized();
+    // no faster than a car can turn: one that's been spun round drives round
+    let angle = (cf2.x * fwd2.x + cf2.y * fwd2.y).clamp(-1.0, 1.0).acos();
+    let most = (0.7 + game::velocity(ptr).length_2d() * 0.25) * dt;
+    let turn = if angle * turn > most { most / angle } else { turn };
+    let mut toward = fwd2 - cf2;
+    if angle > 2.8 {
+        toward = Vec3::new(-cf2.y, cf2.x, 0.0) * 2.0; // dead opposite: pick a side
+    }
+    let blend = (cf2 + toward * turn).normalized();
     let f = Vec3::new(blend.x, blend.y, cf.z).normalized();
     let r = f.cross(cu).normalized();
     let u = r.cross(f).normalized();
@@ -3538,11 +3628,16 @@ unsafe fn steer_traffic(v: &mut NetVehicle, h: Handle, ptr: usize, my_pos: Vec3,
     let off = Vec3::new(goal.x - cur.x, goal.y - cur.y, 0.0);
     let along = off.x * blend.x + off.y * blend.y;
     let mut speed = (v.speed + (along * 1.5).clamp(-8.0, 8.0)).max(0.0);
+    if wait {
+        speed = speed.min((game::velocity(ptr).length_2d() - 14.0 * dt).max(0.0));
+    }
     if v.speed < 0.3 && speed < 0.5 {
         speed = 0.0; // stopped, near enough
     }
     let vz = game::velocity(ptr).z;
-    game::set_velocity(ptr, Vec3::new(blend.x * speed, blend.y * speed, vz));
+    let given = Vec3::new(blend.x * speed, blend.y * speed, vz);
+    game::set_velocity(ptr, given);
+    v.given = Some(given);
     let aside = off - blend * along;
     let l = aside.length_2d();
     if speed > 0.0 && l > 0.02 {

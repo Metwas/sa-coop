@@ -33,6 +33,8 @@ pub struct Agent {
     pub driver_model: u16,
     /// Pre-chosen nodes after `to`, so turns are known in advance.
     pub route: Vec<u32>,
+    /// been in a crash: seconds until it moves again
+    pub stunned: f32,
 }
 
 const ROUTE_AHEAD: usize = 4;
@@ -123,7 +125,7 @@ pub fn spawn(g: &RoadGraph, rng: &mut impl Rng, center: Vec3, players: &[Vec3], 
         if seg.length_2d() < 1.0 || seg.z.abs() > seg.length_2d() {
             continue;
         }
-        let mut a = Agent { from, to, t: rng.gen_range(0.0..1.0), speed: CRUISE_SPEED * 0.6, driver_model: *drivers.choose(rng)?, route: vec![] };
+        let mut a = Agent { from, to, t: rng.gen_range(0.0..1.0), speed: CRUISE_SPEED * 0.6, driver_model: *drivers.choose(rng)?, route: vec![], stunned: 0.0 };
         plan(g, &mut a, rng);
         return Some(a);
     }
@@ -132,6 +134,11 @@ pub fn spawn(g: &RoadGraph, rng: &mut impl Rng, center: Vec3, players: &[Vec3], 
 
 /// Advance one agent. `blocked` = something is right in front of it.
 pub fn step(g: &RoadGraph, a: &mut Agent, dt: f32, blocked: bool, rng: &mut impl Rng) {
+    a.stunned = (a.stunned - dt).max(0.0);
+    if a.stunned > 0.0 {
+        a.speed = 0.0;
+        return;
+    }
     let target = if blocked { 0.0 } else { CRUISE_SPEED * corner_factor(g, a) };
     if a.speed < target {
         a.speed = (a.speed + ACCEL * dt).min(target);

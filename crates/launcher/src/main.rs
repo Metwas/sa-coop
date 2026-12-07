@@ -6,6 +6,7 @@ mod settings;
 mod status;
 mod theme;
 mod handling;
+mod mods;
 mod vehicles;
 mod viewer;
 
@@ -68,6 +69,7 @@ enum Tab {
     Play,
     Character,
     Vehicles,
+    Mods,
     Host,
     Status,
     Settings,
@@ -95,6 +97,7 @@ struct App {
     logo: Option<egui::TextureHandle>,
     viewer: viewer::Viewer,
     vehicles: vehicles::VehiclesTab,
+    mods: mods::ModsTab,
     tab: Tab,
     settings: Settings,
     peds: Vec<PedModel>,
@@ -129,7 +132,9 @@ impl App {
             logo: None,
             viewer: viewer::Viewer::new(),
             vehicles: vehicles::VehiclesTab::new(std::env::args().any(|a| a == "--handling")),
+            mods: Default::default(),
             tab: match std::env::args().nth(1).as_deref() {
+                Some("--mods") => Tab::Mods,
                 Some("--character") => Tab::Character,
                 Some("--vehicles" | "--handling") => Tab::Vehicles,
                 _ => Tab::Play,
@@ -873,8 +878,11 @@ impl eframe::App for App {
                 ui.add_space(10.0);
                 ui.spacing_mut().button_padding = egui::vec2(16.0, 6.0);
                 ui.spacing_mut().item_spacing.x = 4.0;
-                for (t, name) in [(Tab::Play, "Servers"), (Tab::Character, "Character"), (Tab::Vehicles, "Vehicles"), (Tab::Host, "Host"), (Tab::Status, "Status & logs"), (Tab::Settings, "Settings")] {
+                for (t, name) in [(Tab::Play, "Servers"), (Tab::Character, "Character"), (Tab::Vehicles, "Vehicles"), (Tab::Mods, "Mods"), (Tab::Host, "Host"), (Tab::Status, "Status & logs"), (Tab::Settings, "Settings")] {
                     if theme::tab(ui, self.tab == t, name).clicked() {
+                        if t == Tab::Mods {
+                            self.mods.opened();
+                        }
                         if t == Tab::Vehicles {
                             self.vehicles.opened();
                         }
@@ -918,6 +926,10 @@ impl eframe::App for App {
                         }
                     }
                     Tab::Settings => self.ui_settings(ui),
+                    Tab::Mods => {
+                        let game = self.game();
+                        self.mods.ui(ui, &game);
+                    }
                     Tab::Character | Tab::Vehicles => {}
                 });
             }

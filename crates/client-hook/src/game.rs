@@ -165,6 +165,11 @@ pub const VEH_COLOR1: usize = 0x434;
 pub const VEH_DIRT: usize = 0x4B0;
 pub const VEH_COLOR2: usize = 0x435;
 pub const VEH_HEALTH: usize = 0x4C0;
+/// CPhysical: what it last ran into this frame
+pub const PHYS_HIT_BY: usize = 0xDC;
+/// CEntity: low 3 bits are its type
+pub const ENT_TYPE: usize = 0x36;
+pub const TYPE_VEHICLE: u8 = 2;
 pub const MAT_RIGHT: usize = 0x00;
 pub const MAT_FORWARD: usize = 0x10;
 pub const MAT_UP: usize = 0x20;

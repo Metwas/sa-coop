@@ -195,13 +195,15 @@ impl VehicleMod {
 /// Remember the choices and pack the enabled mods for the game, which picks
 /// them up when it next starts. Returns how many are in.
 pub fn apply(root: &Path, mods: &[VehicleMod], vehicles: &[VehicleModel]) -> io::Result<usize> {
-    let n = pack(root, mods, vehicles)?;
+    let others = crate::mods::scan(root);
+    crate::mods::install(root, &others)?;
+    let n = pack(root, mods, vehicles, &others)?;
     crate::sounds::install(root, mods, vehicles)?;
     crate::handling::install(root, mods, vehicles)?;
     Ok(n)
 }
 
-fn pack(root: &Path, mods: &[VehicleMod], vehicles: &[VehicleModel]) -> io::Result<usize> {
+fn pack(root: &Path, mods: &[VehicleMod], vehicles: &[VehicleModel], others: &[crate::mods::Mod]) -> io::Result<usize> {
     let choices: BTreeMap<&str, Choice> = mods.iter().map(|m| (m.name.as_str(), Choice { replaces: m.replaces.clone(), enabled: m.enabled })).collect();
     fs::create_dir_all(root.join(DIR))?;
     fs::write(root.join(CHOICES), serde_json::to_vec_pretty(&choices)?)?;
@@ -220,6 +222,10 @@ fn pack(root: &Path, mods: &[VehicleMod], vehicles: &[VehicleModel]) -> io::Resu
                 files.push((format!("{}{n}.txd", v.name.to_ascii_lowercase()), fs::read(p)?));
             }
         }
+    }
+    let names: HashSet<String> = files.iter().map(|f| f.0.clone()).collect();
+    for (name, f) in crate::mods::packed(others, &names) {
+        files.push((name, fs::read(f)?));
     }
     let img = root.join(IMG);
     if files.is_empty() {
@@ -247,7 +253,7 @@ pub fn add(root: &Path, dropped: &[PathBuf]) -> Result<String, String> {
             files_in(p, 4, &mut files);
             added.push(copy_in(root, &stem(p), &files)?);
         } else if ["zip", "7z", "rar"].iter().any(|e| is(p, e)) {
-            let to = new_folder(root, &stem(p))?;
+            let to = new_folder(&root.join(DIR), &stem(p))?;
             let mut files = vec![];
             let unpacked = unpack(p, &to);
             files_in(&to, 4, &mut files);
@@ -268,10 +274,9 @@ pub fn add(root: &Path, dropped: &[PathBuf]) -> Result<String, String> {
     Ok(added.join(", "))
 }
 
-fn new_folder(root: &Path, name: &str) -> Result<PathBuf, String> {
+pub(crate) fn new_folder(dir: &Path, name: &str) -> Result<PathBuf, String> {
     let clean: String = name.chars().map(|c| if c.is_alphanumeric() || " -_()".contains(c) { c } else { '_' }).take(60).collect();
     let clean = if clean.trim().is_empty() { "vehicle" } else { clean.trim() };
-    let dir = root.join(DIR);
     let to = (1..1000).map(|n| dir.join(if n == 1 { clean.to_string() } else { format!("{clean} {n}") })).find(|p| !p.exists()).ok_or("too many mods with that name")?;
     fs::create_dir_all(&to).map_err(|e| e.to_string())?;
     Ok(to)
@@ -281,7 +286,7 @@ fn copy_in(root: &Path, name: &str, files: &[PathBuf]) -> Result<String, String>
     if !files.iter().any(|f| is(f, "dff")) {
         return Err("no vehicle model (.dff) there; drop the .dff and .txd together".into());
     }
-    let to = new_folder(root, name)?;
+    let to = new_folder(&root.join(DIR), name)?;
     for f in files {
         fs::copy(f, to.join(f.file_name().unwrap_or_default())).map_err(|e| format!("{}: {e}", f.display()))?;
     }
