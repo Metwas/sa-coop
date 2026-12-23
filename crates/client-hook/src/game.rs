@@ -564,6 +564,20 @@ impl Cmd {
 // Opcodes used (names as in Sanny Builder's SA opcode database).
 pub mod op {
     pub const SET_CHAR_COORDINATES: u16 = 0x00A1;
+    pub const DO_FADE: u16 = 0x016A;
+    pub const SET_PLAYER_CONTROL: u16 = 0x01B4;
+    pub const SWITCH_WIDESCREEN: u16 = 0x02A3;
+    pub const LOAD_CUTSCENE: u16 = 0x02E4;
+    pub const HAS_CUTSCENE_LOADED: u16 = 0x06B9;
+    pub const START_CUTSCENE: u16 = 0x02E7;
+    pub const HAS_CUTSCENE_FINISHED: u16 = 0x02E9;
+    pub const CLEAR_CUTSCENE: u16 = 0x02EA;
+    pub const RESTORE_CAMERA_JUMPCUT: u16 = 0x02EB;
+    pub const PLAY_MISSION_PASSED_TUNE: u16 = 0x0394;
+    pub const LOAD_SCENE: u16 = 0x03CB;
+    pub const SET_AREA_VISIBLE: u16 = 0x04BB;
+    pub const FREEZE_CHAR_POSITION: u16 = 0x04D7;
+    pub const SET_CHAR_AREA_VISIBLE: u16 = 0x0860;
     pub const CREATE_CHAR: u16 = 0x009A;
     pub const DELETE_CHAR: u16 = 0x009B;
     pub const CREATE_CAR: u16 = 0x00A5;

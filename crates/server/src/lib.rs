@@ -199,6 +199,9 @@ struct Vehicle {
     last_update: Instant,
     /// player whose game simulates this car while nobody drives it
     owner: Option<PlayerId>,
+    /// a story mission's car: the story host simulates it unless a player
+    /// drives, however near others are. With the host's name for it.
+    story: Option<(PlayerId, i32)>,
 }
 
 impl Vehicle {
@@ -209,6 +212,11 @@ impl Vehicle {
 }
 
 struct Server {
+    /// whose game runs the story missions
+    story_host: Option<PlayerId>,
+    /// the first to join; gets the story back after a lost connection
+    story_name: Option<String>,
+    story_mission: bool,
     cfg: ServerConfig,
     /// mods players have just shared
     mod_news: Option<std::sync::mpsc::Receiver<String>>,
@@ -321,6 +329,9 @@ impl Server {
         let missions = (cfg.master && cfg.missions).then(|| missions::Director::load(&cfg.data_dir));
         let now = Instant::now();
         let s = Server {
+            story_host: None,
+            story_name: None,
+            story_mission: false,
             mod_news: None,
             cfg,
             sock,
@@ -527,6 +538,8 @@ impl Server {
             self.send(id, ServerMsg::Mission(view), true);
         }
         self.broadcast(ServerMsg::PlayerJoined { id, name: name.clone(), appearance }, true, Some(id));
+        self.pick_story_host();
+        self.send(id, ServerMsg::StoryHost { id: self.story_host }, true);
         self.broadcast(ServerMsg::Chat { from: None, text: format!("{name} joined the game") }, true, None);
     }
 
@@ -615,7 +628,9 @@ impl Server {
             }
             ClientMsg::VehicleSync(state) => {
                 let Some(v) = self.vehicles.get_mut(&state.id) else { return };
-                if v.owner != Some(pid) || v.has_players() || v.traffic.is_some() {
+                // the mission's people can be driving players around
+                let driven = if v.story.is_some() { matches!(v.info.driver, Some(Occupant::Player(_))) } else { v.has_players() };
+                if v.owner != Some(pid) || driven || v.traffic.is_some() {
                     return;
                 }
                 v.info.state = state;
@@ -738,9 +753,144 @@ impl Server {
                     }
                 }
             }
+            ClientMsg::StoryState(mut state) => {
+                if self.story_host != Some(pid) {
+                    return;
+                }
+                state.blips.truncate(story::MAX_STORY_BLIPS);
+                state.areas.truncate(story::MAX_STORY_AREAS);
+                let on = state.mission.is_some();
+                if on != self.story_mission {
+                    self.story_mission = on;
+                    self.log(match &state.mission {
+                        Some(m) => format!("story mission '{m}' started"),
+                        None => "story mission over".into(),
+                    });
+                }
+                self.broadcast(ServerMsg::StoryState(state), false, Some(pid));
+            }
+            ClientMsg::StoryEvent { run, n, event } => {
+                if self.story_host == Some(pid) {
+                    self.broadcast(ServerMsg::StoryEvent { run, n, event }, true, Some(pid));
+                }
+            }
+            ClientMsg::StoryPeds { alive, mut peds } => {
+                if self.story_host != Some(pid) {
+                    return;
+                }
+                peds.truncate(24);
+                let at = self.players[&pid].pos;
+                self.relay_near(pid, at, &ServerMsg::StoryPeds { owner: pid, alive, peds });
+            }
+            ClientMsg::OwnedPedHit { owner, id, damage } => {
+                let (Some(p), Some(o)) = (self.players.get(&pid), self.players.get(&owner)) else { return };
+                if owner != pid && p.pos.distance(o.pos) < STREAM_RADIUS && (0.0..=2000.0).contains(&damage) {
+                    self.send(owner, ServerMsg::OwnedPedHit { id, damage }, true);
+                }
+            }
+            ClientMsg::ShareVehicle { tag, vehicle, npcs } => self.on_share_vehicle(pid, tag, vehicle, npcs),
+            ClientMsg::UnshareVehicle { id, gone } => {
+                let Some(v) = self.vehicles.get_mut(&id) else { return };
+                if v.story.map(|s| s.0) != Some(pid) {
+                    return;
+                }
+                if gone {
+                    self.remove_vehicle(id);
+                } else {
+                    v.story = None;
+                    self.set_npcs(id, 0);
+                }
+            }
             ClientMsg::Ping { t } => self.send(pid, ServerMsg::Pong { t }, false),
             ClientMsg::Bye => self.drop_player(pid, "left"),
         }
+    }
+
+    // ---------------------------------------------------------------- story
+
+    /// The first player to join runs the story, and gets it back when they
+    /// return (not in the middle of someone else's mission).
+    fn pick_story_host(&mut self) {
+        let first = self.story_name.as_ref().and_then(|n| self.players.iter().filter(|(_, p)| p.name == *n).map(|(id, _)| *id).min());
+        let current = self.story_host.filter(|h| self.players.contains_key(h));
+        let is_first = current.is_some_and(|h| Some(&self.players[&h].name) == self.story_name.as_ref());
+        let want = match (current, first) {
+            (Some(_), Some(f)) if !is_first && !self.story_mission => Some(f),
+            (Some(h), _) => Some(h),
+            (None, Some(f)) => Some(f),
+            (None, None) => self.players.keys().min().copied(),
+        };
+        if want == self.story_host {
+            return;
+        }
+        // cars of the last host's mission are ordinary ones now
+        let old: Vec<VehicleId> = self.vehicles.iter().filter(|(_, v)| v.story.is_some_and(|s| Some(s.0) != want)).map(|(id, _)| *id).collect();
+        for id in old {
+            self.vehicles.get_mut(&id).unwrap().story = None;
+            self.set_npcs(id, 0);
+        }
+        self.story_host = want;
+        self.story_mission = false;
+        if let Some(h) = want {
+            let name = self.players[&h].name.clone();
+            self.log(format!("{name}'s game runs the story missions"));
+            self.story_name.get_or_insert(name);
+        }
+        self.broadcast(ServerMsg::StoryHost { id: want }, true, None);
+    }
+
+    fn on_share_vehicle(&mut self, pid: PlayerId, tag: i32, vref: VehicleRef, npcs: u16) {
+        if self.story_host != Some(pid) {
+            return;
+        }
+        let known = self.vehicles.iter().find(|(_, v)| v.story == Some((pid, tag))).map(|(id, _)| *id);
+        let id = match (known, vref) {
+            (Some(id), _) => id,
+            (None, VehicleRef::Net(id)) if self.vehicles.contains_key(&id) => id,
+            (None, VehicleRef::Net(_)) => return,
+            (None, VehicleRef::Local(lv)) => {
+                if !(400..=611).contains(&lv.model) {
+                    return;
+                }
+                // Their own game has this car: telling them it spawned could make another.
+                self.create_vehicle_except(lv.model, lv.colors, lv.pos, lv.heading, Some(pid))
+            }
+        };
+        let v = self.vehicles.get_mut(&id).unwrap();
+        v.story = Some((pid, tag));
+        v.traffic = None;
+        v.info.traffic = false;
+        self.set_npcs(id, npcs);
+        let info = self.vehicles[&id].info.clone();
+        self.send(pid, ServerMsg::VehicleShared { tag, info }, true);
+    }
+
+    /// Which seats the mission's people have. Players keep theirs.
+    fn set_npcs(&mut self, id: VehicleId, npcs: u16) {
+        let Some(v) = self.vehicles.get_mut(&id) else { return };
+        let seat = |now: Option<Occupant>, bit: usize| match now {
+            Some(Occupant::Player(_)) => now,
+            _ => (npcs & (1 << bit) != 0).then_some(Occupant::Npc),
+        };
+        let driver = seat(v.info.driver, 0);
+        let passengers: Vec<_> = v.info.passengers.iter().enumerate().map(|(i, p)| seat(*p, i + 1)).collect();
+        if driver == v.info.driver && passengers == v.info.passengers {
+            return;
+        }
+        v.info.driver = driver;
+        v.info.passengers = passengers.clone();
+        self.broadcast(ServerMsg::Occupancy { vehicle: id, driver, passengers }, true, None);
+    }
+
+    fn remove_vehicle(&mut self, id: VehicleId) {
+        self.vehicles.remove(&id);
+        for p in self.players.values_mut() {
+            if p.vehicle.is_some_and(|(v, _)| v == id) {
+                p.vehicle = None;
+                p.entering_since = None;
+            }
+        }
+        self.broadcast(ServerMsg::VehicleRemoved { id }, true, None);
     }
 
     // ------------------------------------------------------------- vehicles
@@ -828,6 +978,10 @@ impl Server {
 
     /// Create a server vehicle (parked, no occupants) and replicate it to everyone.
     fn create_vehicle(&mut self, model: u16, colors: [u8; 2], pos: Vec3, heading: f32) -> VehicleId {
+        self.create_vehicle_except(model, colors, pos, heading, None)
+    }
+
+    fn create_vehicle_except(&mut self, model: u16, colors: [u8; 2], pos: Vec3, heading: f32, except: Option<PlayerId>) -> VehicleId {
         self.trim_player_vehicles();
         let id = self.alloc_vehicle_id();
         let (fx, fy) = dir_from_heading(heading);
@@ -850,8 +1004,8 @@ impl Server {
                 ..Default::default()
             },
         };
-        self.vehicles.insert(id, Vehicle { info: info.clone(), traffic: None, last_update: Instant::now(), owner: None });
-        self.broadcast(ServerMsg::VehicleSpawned(info), true, None);
+        self.vehicles.insert(id, Vehicle { info: info.clone(), traffic: None, last_update: Instant::now(), owner: None, story: None });
+        self.broadcast(ServerMsg::VehicleSpawned(info), true, except);
         id
     }
 
@@ -860,7 +1014,7 @@ impl Server {
         let mut empty: Vec<(Instant, VehicleId)> = self
             .vehicles
             .iter()
-            .filter(|(id, v)| v.traffic.is_none() && !v.has_players() && !protected.contains(id))
+            .filter(|(id, v)| v.traffic.is_none() && !v.has_players() && v.story.is_none() && !protected.contains(id))
             .map(|(id, v)| (v.last_update, *id))
             .collect();
         let total = self.vehicles.values().filter(|v| v.traffic.is_none()).count();
@@ -1185,7 +1339,7 @@ impl Server {
                         ..Default::default()
                     },
                 };
-                self.vehicles.insert(id, Vehicle { info, traffic: Some(agent), last_update: Instant::now(), owner: None });
+                self.vehicles.insert(id, Vehicle { info, traffic: Some(agent), last_update: Instant::now(), owner: None, story: None });
                 budget -= 1;
             }
         }
@@ -1272,6 +1426,7 @@ impl Server {
         }
         self.log(format!("{} {why}", p.name));
         self.broadcast(ServerMsg::PlayerLeft { id: pid }, true, None);
+        self.pick_story_host();
         self.broadcast(ServerMsg::Chat { from: None, text: format!("{} {why}", p.name) }, true, None);
     }
 
@@ -1300,6 +1455,8 @@ impl Server {
             let pos = v.info.state.pos;
             let want = if let Some(Occupant::Player(d)) = v.info.driver {
                 Some(d)
+            } else if let Some((host, _)) = v.story {
+                Some(host)
             } else {
                 let nearest = players.iter().map(|(id, p)| (*id, p.distance(pos))).filter(|(_, d)| *d < RANGE).min_by(|a, b| a.1.total_cmp(&b.1));
                 let current = v.owner.and_then(|o| players.iter().find(|(id, _)| *id == o)).map(|(id, p)| (*id, p.distance(pos))).filter(|(_, d)| *d < RANGE);
