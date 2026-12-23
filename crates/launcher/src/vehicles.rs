@@ -173,7 +173,7 @@ fn edit_garage(root: &Path, change: impl FnOnce(&mut Vec<SavedVehicle>)) -> Resu
 }
 
 impl VehiclesTab {
-    pub fn new(driving: bool) -> Self {
+    pub fn new(driving: bool, gpu: std::sync::Arc<crate::gpu::Gpu>) -> Self {
         VehiclesTab {
             loaded: None,
             filter: String::new(),
@@ -190,7 +190,7 @@ impl VehiclesTab {
             painting: 0,
             message: None,
             sounds: None,
-            turntable: Turntable::new(View { yaw: 0.6, pitch: 0.2, zoom: 1.0 }, false),
+            turntable: Turntable::new(gpu, View { yaw: 0.6, pitch: 0.2, zoom: 1.0 }, false),
             driving,
             editor: Editor::default(),
         }

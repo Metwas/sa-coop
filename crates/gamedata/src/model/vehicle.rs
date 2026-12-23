@@ -257,35 +257,44 @@ fn place(clump: &Clump, parts: &[Part], (wheel_size, rear_ratio): (f32, f32), fi
 }
 
 impl Picture for Vehicle {
-    fn render(&self, w: usize, h: usize, view: View, _time: f32) -> Vec<u8> {
-        let dist = self.radius * 3.2;
-        let zoom = view.zoom.max(0.1);
-        let scale = 0.47 * (w as f32).min(h as f32 * 1.7) / self.radius * dist * zoom;
-        let cam = Camera::new(w, h, view, self.centre, dist, scale);
-        let mut tris = vec![];
-        for Placed { part, mesh, at, wheel } in &self.placed {
+    fn scene(&self) -> Scene {
+        let mut out = Builder::default();
+        for (n, Placed { part, mesh, wheel, .. }) in self.placed.iter().enumerate() {
             let mesh = &part.map_or(&self.clump, |p| &self.parts[p].clump).meshes[*mesh];
-            let verts: Vec<V> = (0..mesh.pos.len()).map(|i| cam.vertex(at.point(mesh.pos[i]), at.dir(mesh.normal[i]), mesh.uv[i])).collect();
             for (tri, m) in &mesh.tris {
                 let Some(mat) = mesh.materials.get(*m as usize) else { continue };
-                let [r, g, b, a] = mat.colour;
-                let paint = PAINT.iter().position(|p| *p == [r, g, b]);
-                let wheel_colour = self.wheel_colour.filter(|_| *wheel && [r, g, b] != crate::wheels::RUBBER);
-                let [r, g, b] = match paint {
+                let [r, g, blue, a] = mat.colour;
+                let paint = PAINT.iter().position(|p| *p == [r, g, blue]);
+                let wheel_colour = self.wheel_colour.filter(|_| *wheel && [r, g, blue] != crate::wheels::RUBBER);
+                let [r, g, blue] = match paint {
                     _ if wheel_colour.is_some() => wheel_colour.unwrap_or_default(),
                     Some(i) => self.colours[i],
-                    None if LIGHTS.contains(&[r, g, b]) => [255; 3],
-                    None => [r, g, b],
+                    None if LIGHTS.contains(&[r, g, blue]) => [255; 3],
+                    None => [r, g, blue],
                 };
                 let key = mat.texture.as_deref().unwrap_or("");
                 let tex = self.paintjob.as_ref().filter(|_| key.starts_with("remap"));
                 let tex = tex.or_else(|| self.textures.get(key).or_else(|| self.shared.get(key)));
                 let blend = a < 250 || (tex.is_some() && self.glassy.contains(key));
                 let gloss = if paint.is_some() { 0.35 } else if a < 250 { 0.5 } else { 0.1 };
-                tris.push(Tri { v: tri.map(|i| verts[i as usize]), tex: tex.map(|t| &**t), tint: [r, g, b, a], gloss, blend });
+                let vertex = |i: u16| {
+                    let i = i as usize;
+                    Vertex { pos: mesh.pos[i], normal: mesh.normal[i], uv: mesh.uv[i], bones: [n as u16; 4], weights: [1.0, 0.0, 0.0, 0.0], tint: [r, g, blue, a], gloss }
+                };
+                out.add(tri.map(vertex), tex, blend);
             }
         }
-        raster(w, h, tris)
+        out.finish()
+    }
+
+    fn pose(&self, _time: f32) -> Vec<Mat> {
+        self.placed.iter().map(|p| p.at).collect()
+    }
+
+    fn camera(&self, w: usize, h: usize, view: View) -> Camera {
+        let dist = self.radius * 3.2;
+        let scale = 0.47 * (w as f32).min(h as f32 * 1.7) / self.radius * dist * view.zoom.max(0.1);
+        Camera::new(w, h, view, self.centre, dist, scale)
     }
 }
 

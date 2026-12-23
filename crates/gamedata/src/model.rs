@@ -1,5 +1,5 @@
 //! Reading the game's character models (IMG archives, RenderWare DFF meshes
-//! and TXD textures, IFP animations) and drawing them in software.
+//! and TXD textures, IFP animations) and laying them out for a GPU to draw.
 //!
 //! Custom skins come from anywhere, so every read is bounds-checked: a broken
 //! file gives `None`, never a panic.
@@ -158,7 +158,7 @@ impl Img {
 pub struct Mat([[f32; 3]; 4]);
 
 impl Mat {
-    const ID: Mat = Mat([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0., 0., 0.]]);
+    pub const ID: Mat = Mat([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0., 0., 0.]]);
 
     fn dir(&self, v: [f32; 3]) -> [f32; 3] {
         let m = &self.0;
@@ -170,6 +170,10 @@ impl Mat {
     }
     fn mul(&self, b: &Mat) -> Mat {
         Mat([self.dir(b.0[0]), self.dir(b.0[1]), self.dir(b.0[2]), self.point(b.0[3])])
+    }
+    /// As three rows of four, the way shaders take it.
+    pub fn rows(&self) -> [[f32; 4]; 3] {
+        std::array::from_fn(|r| std::array::from_fn(|c| self.0[c][r]))
     }
     fn from_quat(q: [f32; 4], pos: [f32; 3]) -> Mat {
         let [x, y, z, w] = q;
@@ -632,6 +636,13 @@ struct Part {
     all: Option<Arc<Texture>>,
 }
 
+impl Character {
+    pub fn from_files(dff: &[u8], txd: &[u8], anim: Option<Arc<Anim>>) -> Option<Character> {
+        let part = Part { clump: Clump::parse(dff)?, textures: parse_txd(txd), all: None };
+        Some(Character { parts: vec![part], anim })
+    }
+}
+
 /// What CJ wears where nothing else is picked: (body part, texture, model).
 pub const CJ_DEFAULT: [(u8, &str, &str); 4] = [(0, "vest", "vest"), (1, "player_face", "head"), (2, "jeansdenim", "jeans"), (3, "sneakerbincblk", "sneaker")];
 
@@ -676,8 +687,7 @@ impl Wardrobe {
     }
 
     pub fn from_files(&mut self, dff: &[u8], txd: &[u8], anim_group: &str) -> Option<Character> {
-        let part = Part { clump: Clump::parse(dff)?, textures: parse_txd(txd), all: None };
-        Some(Character { parts: vec![part], anim: self.idle(anim_group) })
+        Character::from_files(dff, txd, self.idle(anim_group))
     }
 
     /// CJ wearing `clothes` (body part, texture, model) over his default outfit.
@@ -769,14 +779,142 @@ struct Tri<'a> {
     blend: bool,
 }
 
-/// Something that can be drawn.
-pub trait Picture {
-    /// Returns w*h RGBA pixels (premultiplied alpha) on a transparent background.
-    /// `time` is seconds into any animation.
-    fn render(&self, w: usize, h: usize, view: View, time: f32) -> Vec<u8>;
+/// One corner of a triangle, laid out as the GPU reads it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Vertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    /// which matrices of the pose move it ...
+    pub bones: [u16; 4],
+    /// ... and how much each
+    pub weights: [f32; 4],
+    pub tint: [u8; 4],
+    /// how strongly highlights show
+    pub gloss: f32,
 }
 
-struct Camera {
+/// A see-through triangle: drawn after the solid ones, furthest first.
+#[derive(Clone, Copy, Debug)]
+pub struct Glass {
+    /// its first vertex; the other two follow
+    pub first: u32,
+    pub texture: Option<usize>,
+}
+
+/// Everything about a model that stays the same from picture to picture.
+#[derive(Default)]
+pub struct Scene {
+    /// three to a triangle
+    pub vertices: Vec<Vertex>,
+    pub textures: Vec<Arc<Texture>>,
+    /// triangles that hide what's behind, by texture
+    pub solid: Vec<(Option<usize>, std::ops::Range<u32>)>,
+    pub glass: Vec<Glass>,
+}
+
+/// Puts a scene together a triangle at a time.
+#[derive(Default)]
+struct Builder {
+    scene: Scene,
+    solid: Vec<(Option<usize>, Vec<Vertex>)>,
+    glass: Vec<(Option<usize>, [Vertex; 3])>,
+}
+
+impl Builder {
+    fn add(&mut self, v: [Vertex; 3], texture: Option<&Arc<Texture>>, blend: bool) {
+        let textures = &mut self.scene.textures;
+        let texture = texture.map(|t| {
+            textures.iter().position(|o| Arc::ptr_eq(o, t)).unwrap_or_else(|| {
+                textures.push(t.clone());
+                textures.len() - 1
+            })
+        });
+        if blend {
+            self.glass.push((texture, v));
+        } else if let Some((_, l)) = self.solid.iter_mut().find(|(t, _)| *t == texture) {
+            l.extend(v);
+        } else {
+            self.solid.push((texture, v.to_vec()));
+        }
+    }
+
+    fn finish(self) -> Scene {
+        let mut s = self.scene;
+        for (texture, v) in self.solid {
+            let from = s.vertices.len() as u32;
+            s.vertices.extend(v);
+            s.solid.push((texture, from..s.vertices.len() as u32));
+        }
+        for (texture, v) in self.glass {
+            s.glass.push(Glass { first: s.vertices.len() as u32, texture });
+            s.vertices.extend(v);
+        }
+        s
+    }
+}
+
+/// Something that can be drawn.
+pub trait Picture {
+    fn scene(&self) -> Scene;
+    /// The matrices its vertices refer to, `time` seconds into any animation.
+    fn pose(&self, time: f32) -> Vec<Mat>;
+    fn camera(&self, w: usize, h: usize, view: View) -> Camera;
+
+    /// Draw it without a GPU: slow, but the same on every computer. Tests go by it.
+    /// Returns w*h RGBA pixels (premultiplied alpha) on a transparent background.
+    fn render(&self, w: usize, h: usize, view: View, time: f32) -> Vec<u8> {
+        let (scene, pose, cam) = (self.scene(), self.pose(time), self.camera(w, h, view));
+        let verts: Vec<V> = scene.vertices.iter().map(|v| { let (p, n) = posed(v, &pose); cam.vertex(p, n, v.uv) }).collect();
+        let tri = |i: usize, texture: Option<usize>, blend: bool| Tri {
+            v: [verts[i], verts[i + 1], verts[i + 2]],
+            tex: texture.map(|t| &*scene.textures[t]),
+            tint: scene.vertices[i].tint,
+            gloss: scene.vertices[i].gloss,
+            blend,
+        };
+        let mut tris: Vec<Tri> = vec![];
+        for (t, range) in &scene.solid {
+            tris.extend(range.clone().step_by(3).map(|i| tri(i as usize, *t, false)));
+        }
+        tris.extend(scene.glass.iter().map(|g| tri(g.first as usize, g.texture, true)));
+        raster(w, h, tris)
+    }
+}
+
+/// Where a vertex is, and which way it faces, in a pose.
+fn posed(v: &Vertex, pose: &[Mat]) -> ([f32; 3], [f32; 3]) {
+    let (mut p, mut n) = ([0.0; 3], [0.0; 3]);
+    for (bone, weight) in v.bones.iter().zip(v.weights) {
+        let Some(m) = pose.get(*bone as usize).filter(|_| weight > 0.0) else { continue };
+        let (a, b) = (m.point(v.pos), m.dir(v.normal));
+        for c in 0..3 {
+            p[c] += a[c] * weight;
+            n[c] += b[c] * weight;
+        }
+    }
+    (p, n)
+}
+
+impl Scene {
+    /// The see-through triangles, furthest from the camera first.
+    pub fn glass_in_order(&self, pose: &[Mat], cam: &Camera) -> Vec<Glass> {
+        let mut l: Vec<(f32, Glass)> = self
+            .glass
+            .iter()
+            .map(|g| {
+                let i = g.first as usize;
+                let near: f32 = self.vertices[i..i + 3].iter().map(|v| cam.vertex(posed(v, pose).0, [0.0; 3], v.uv).iz).sum();
+                (near, *g)
+            })
+            .collect();
+        l.sort_by(|a, b| a.0.total_cmp(&b.0));
+        l.into_iter().map(|(_, g)| g).collect()
+    }
+}
+
+pub struct Camera {
     size: (f32, f32),
     yaw: (f32, f32),
     pitch: (f32, f32),
@@ -786,8 +924,26 @@ struct Camera {
 }
 
 impl Camera {
-    fn new(w: usize, h: usize, view: View, centre: [f32; 3], dist: f32, scale: f32) -> Camera {
+    pub fn new(w: usize, h: usize, view: View, centre: [f32; 3], dist: f32, scale: f32) -> Camera {
         Camera { size: (w as f32, h as f32), yaw: view.yaw.sin_cos(), pitch: view.pitch.sin_cos(), centre, dist, scale }
+    }
+
+    /// For a shader, as rows: model space to clip space (depth 1 at the nearest
+    /// point that's drawn, 0 far away), and the turn alone, for normals.
+    pub fn matrices(&self) -> ([[f32; 4]; 4], [[f32; 4]; 3]) {
+        let ((sy, cy), (sp, cp)) = (self.yaw, self.pitch);
+        let turn = [[cy, -sy, 0.0], [sy * cp, cy * cp, sp], [-sy * sp, -cy * sp, cp]];
+        let row = |r: [f32; 3], s: f32, plus: f32| {
+            let c = self.centre;
+            [r[0] * s, r[1] * s, r[2] * s, plus - (r[0] * c[0] + r[1] * c[1] + r[2] * c[2]) * s]
+        };
+        let clip = [
+            row(turn[0], -2.0 * self.scale / self.size.0, 0.0),
+            row(turn[2], 2.0 * self.scale / self.size.1, 0.0),
+            [0.0, 0.0, 0.0, self.dist * 0.03],
+            row(turn[1], -1.0, self.dist),
+        ];
+        (clip, turn.map(|r| [r[0], r[1], r[2], 0.0]))
     }
 
     fn spin(&self, v: [f32; 3]) -> [f32; 3] {
@@ -819,54 +975,58 @@ impl Camera {
 }
 
 impl Picture for Character {
-    fn render(&self, w: usize, h: usize, view: View, time: f32) -> Vec<u8> {
-        let (sw, sh) = (w as f32, h as f32);
-        let mut tris: Vec<Tri> = vec![];
-        const DIST: f32 = 6.0;
-        // characters stand about 1.9 m tall around their hips at z = 0
-        let zoom = view.zoom.max(0.1);
-        let centre = -0.07 + 0.95 * (1.0 - 1.0 / zoom.max(1.0));
-        let cam = Camera::new(w, h, view, [0.0, 0.0, centre], DIST, (sh / 2.15).min(sw / 1.35) * zoom * DIST);
-
+    fn scene(&self) -> Scene {
+        let mut b = Builder::default();
+        // where this mesh's matrices start in the pose
+        let mut base = 0;
         for part in &self.parts {
-            let globals = part.clump.pose(self.anim.as_deref(), time);
-            let bones: Vec<Option<Mat>> = part.clump.bone_frames.iter().map(|f| f.map(|f| globals[f])).collect();
             for mesh in &part.clump.meshes {
-                let bone: Vec<Mat> = match &mesh.skin {
-                    Some(s) => s.inverse.iter().enumerate().map(|(i, inv)| bones.get(i).copied().flatten().map_or(Mat::ID, |g| g.mul(inv))).collect(),
-                    None => vec![],
+                let bones = mesh.skin.as_ref().map_or(1, |s| s.inverse.len());
+                let vertex = |i: usize, tint: [u8; 4]| {
+                    let (mut to, mut weights) = ([base as u16; 4], [1.0, 0.0, 0.0, 0.0]);
+                    if let Some(s) = &mesh.skin {
+                        for k in 0..4 {
+                            let n = s.index[i][k] as usize;
+                            let there = n < bones;
+                            to[k] = if there { (base + n) as u16 } else { 0 };
+                            weights[k] = if there { s.weight[i][k] } else { 0.0 };
+                        }
+                    }
+                    Vertex { pos: mesh.pos[i], normal: mesh.normal[i], uv: mesh.uv[i], bones: to, weights, tint, gloss: 0.0 }
                 };
-                let verts: Vec<V> = (0..mesh.pos.len())
-                    .map(|i| {
-                        let (p, n) = match &mesh.skin {
-                            Some(s) => {
-                                let (mut p, mut n) = ([0.0; 3], [0.0; 3]);
-                                for k in 0..4 {
-                                    let wt = s.weight[i][k];
-                                    let Some(m) = bone.get(s.index[i][k] as usize).filter(|_| wt > 0.0) else { continue };
-                                    let (a, b) = (m.point(mesh.pos[i]), m.dir(mesh.normal[i]));
-                                    for c in 0..3 {
-                                        p[c] += a[c] * wt;
-                                        n[c] += b[c] * wt;
-                                    }
-                                }
-                                (p, n)
-                            }
-                            None => (globals[mesh.frame].point(mesh.pos[i]), globals[mesh.frame].dir(mesh.normal[i])),
-                        };
-                        cam.vertex(p, n, mesh.uv[i])
-                    })
-                    .collect();
                 for (tri, m) in &mesh.tris {
                     let mat = mesh.materials.get(*m as usize);
                     let tex = part.all.as_ref().or_else(|| part.textures.get(mat?.texture.as_ref()?));
                     let tint = if part.all.is_some() { [255; 4] } else { mat.map_or([255; 4], |m| m.colour) };
-                    tris.push(Tri { v: tri.map(|i| verts[i as usize]), tex: tex.map(|t| &**t), tint, gloss: 0.0, blend: false });
+                    b.add(tri.map(|i| vertex(i as usize, tint)), tex, false);
+                }
+                base += bones;
+            }
+        }
+        b.finish()
+    }
+
+    fn pose(&self, time: f32) -> Vec<Mat> {
+        let mut out = vec![];
+        for part in &self.parts {
+            let globals = part.clump.pose(self.anim.as_deref(), time);
+            let bone = |i: usize| part.clump.bone_frames.get(i).copied().flatten().map(|f| globals[f]);
+            for mesh in &part.clump.meshes {
+                match &mesh.skin {
+                    Some(s) => out.extend(s.inverse.iter().enumerate().map(|(i, inv)| bone(i).map_or(Mat::ID, |g| g.mul(inv)))),
+                    None => out.push(globals[mesh.frame]),
                 }
             }
         }
+        out
+    }
 
-        raster(w, h, tris)
+    fn camera(&self, w: usize, h: usize, view: View) -> Camera {
+        const DIST: f32 = 6.0;
+        // characters stand about 1.9 m tall around their hips at z = 0
+        let zoom = view.zoom.max(0.1);
+        let centre = -0.07 + 0.95 * (1.0 - 1.0 / zoom.max(1.0));
+        Camera::new(w, h, view, [0.0, 0.0, centre], DIST, (h as f32 / 2.15).min(w as f32 / 1.35) * zoom * DIST)
     }
 }
 

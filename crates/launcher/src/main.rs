@@ -1,6 +1,7 @@
 //! SA Co-op launcher: character + clothes picker, LAN / master server browser,
 //! embedded server host, and game launch (via Proton on Linux).
 
+mod gpu;
 mod launch;
 mod settings;
 mod status;
@@ -46,11 +47,13 @@ fn main() -> eframe::Result {
             .with_icon(icon())
             .with_inner_size([1040.0, 720.0])
             .with_min_inner_size([760.0, 480.0]),
+        renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
     eframe::run_native("SA Co-op", opts, Box::new(|cc| {
         theme::install(&cc.egui_ctx);
-        let mut app = App::new();
+        let state = cc.wgpu_render_state.as_ref().ok_or("no graphics card to draw with")?;
+        let mut app = App::new(std::sync::Arc::new(gpu::Gpu::new(state)));
         let icon = icon();
         let img = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
         let opts = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
@@ -125,13 +128,13 @@ struct App {
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(gpu: std::sync::Arc<gpu::Gpu>) -> Self {
         let (tx, rx) = channel();
         let settings = Settings::load();
         let mut app = App {
             logo: None,
-            viewer: viewer::Viewer::new(),
-            vehicles: vehicles::VehiclesTab::new(std::env::args().any(|a| a == "--handling")),
+            viewer: viewer::Viewer::new(gpu.clone()),
+            vehicles: vehicles::VehiclesTab::new(std::env::args().any(|a| a == "--handling"), gpu),
             mods: Default::default(),
             tab: match std::env::args().nth(1).as_deref() {
                 Some("--mods") => Tab::Mods,
