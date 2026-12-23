@@ -40,9 +40,9 @@ One game runs the story: the first player to join the server is the **story host
 - **Ending:** passed or failed, it ends for everyone, and the others get the same money.
 - **Side activities** (taxi, races, gyms, schools, save points) stay each player's own.
 
-Everyone needs the same version of the mod. What the link does is in the game's `sa-coop` log, on the lines that start with `story`.
+Everyone needs the same version of the mod. What the link does is logged in `sa-coop/client.log` in the game folder, on the lines that mention `story`.
 
-The approach follows [Karimov-Akbar/sa-coop](https://github.com/Karimov-Akbar/sa-coop) (MIT), whose notes on the script engine made it possible.
+The approach follows [Karimov-Akbar/sa-coop](https://github.com/Karimov-Akbar/sa-coop) (MIT), which targets the same version of the game.
 
 ## Requirements
 
