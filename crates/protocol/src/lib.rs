@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ops::{Add, Mul, RangeInclusive, Sub};
 use std::time::{Duration, Instant};
 
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 pub const DEFAULT_PORT: u16 = 7777;
 /// LAN discovery broadcasts a `Discover` to every port in this range.
 pub const DISCOVERY_PORTS: RangeInclusive<u16> = 7777..=7786;
@@ -120,6 +120,9 @@ pub struct OwnedPed {
     /// owner-local id
     pub id: u16,
     pub model: u16,
+    /// Sweet, Ryder...: the game's key for the name of who `model` is on the
+    /// owner's PC, one of ten slots each game fills for itself (0: not one)
+    pub special: u32,
     pub pos: Vec3,
     pub vel: Vec3,
     pub heading: f32,

@@ -711,6 +711,9 @@ const MAX_PENDING: usize = 4;
 /// keeps at most a few requests outstanding: a pile of queued requests is what
 /// made a later "load everything now" overflow streaming memory and hang.
 pub fn request_model(model: u16) -> bool {
+    if !has_file(model) {
+        return false;
+    }
     let mut pending = PENDING.lock().unwrap();
     if Cmd::new(op::HAS_MODEL_LOADED).i(model as i32).run().cond {
         pending.retain(|(m, _)| *m != model);
@@ -758,7 +761,60 @@ pub fn vehicle_slots_free() -> i32 {
     unsafe { Pool::vehicles().map(|p| p.free_slots()).unwrap_or(0) }
 }
 
+/// CModelInfo's pointers; in each, +4 the key of its name, +8 users (u16).
+const MODEL_INFOS: usize = 0x00A9_B0C8;
+/// CStreaming's list, 0x14 bytes a model; +0xC is its size on disc.
+const STREAMING_INFOS: usize = 0x008E_4CC0;
+/// CDirectory of what's in the archives without a model of its own, such as the
+/// story's characters: +0 entries (0x20 bytes, name at +8), +8 how many.
+const EXTRA_OBJECTS: usize = 0x008E_48D0;
+const FN_UPPERCASE_KEY: usize = 0x0053_CF30;
+/// Models a script fills with a character by name ("special characters").
+pub const SPECIAL_MODELS: std::ops::RangeInclusive<u16> = 290..=299;
+
+/// Is there a file to load for this model? The game waits forever for one that
+/// hasn't, as an empty special character slot.
+pub fn has_file(model: u16) -> bool {
+    (model as usize) < 20_000 && unsafe { read::<usize>(MODEL_INFOS + model as usize * 4) != 0 && read::<u32>(STREAMING_INFOS + model as usize * 0x14 + 0xC) != 0 }
+}
+
+/// Who's in a special character slot now, as the key of their name.
+pub fn special_key(model: u16) -> u32 {
+    if !SPECIAL_MODELS.contains(&model) || !has_file(model) {
+        return 0;
+    }
+    unsafe { read(read::<usize>(MODEL_INFOS + model as usize * 4) + 4) }
+}
+
+/// Is anyone wearing this model?
+pub fn model_in_use(model: u16) -> bool {
+    let info: usize = unsafe { read(MODEL_INFOS + model as usize * 4) };
+    info != 0 && unsafe { read::<u16>(info + 8) } != 0
+}
+
+/// The character with this key, if this game has them.
+pub fn special_name(key: u32) -> Option<String> {
+    unsafe {
+        let dir: usize = read(EXTRA_OBJECTS);
+        if dir < 0x10000 || key == 0 {
+            return None;
+        }
+        let (list, n): (usize, u32) = (read(dir), read(dir + 8));
+        let key_of: extern "C" fn(*const u8) -> u32 = std::mem::transmute(FN_UPPERCASE_KEY);
+        (0..n.min(4096) as usize).map(|i| list + i * 0x20 + 8).find_map(|name| {
+            let b: [u8; 24] = read(name);
+            // (a script's text for a name is 8 long)
+            let len = b.iter().position(|c| *c == 0).filter(|l| (1..8).contains(l))?;
+            (key_of(name as *const u8) == key).then(|| String::from_utf8_lossy(&b[..len]).into_owned())
+        })
+    }
+}
+
 pub fn load_model(model: u16) {
+    if !has_file(model) {
+        crate::log!("model {model} has no file here; not loading it");
+        return;
+    }
     let r = Cmd::new(op::HAS_MODEL_LOADED).i(model as i32).run();
     if !r.cond {
         Cmd::new(op::REQUEST_MODEL).i(model as i32).run();

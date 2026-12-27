@@ -374,6 +374,7 @@ impl Sync {
                 peds.push(OwnedPed {
                     id,
                     model: game::model(p),
+                    special: game::special_key(game::model(p)),
                     pos,
                     vel: game::velocity(p),
                     heading: game::heading(p),

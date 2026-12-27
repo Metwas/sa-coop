@@ -1922,6 +1922,7 @@ impl Sync {
                 list.push(protocol::OwnedPed {
                     id,
                     model,
+                    special: 0,
                     pos,
                     vel: game::velocity(ptr),
                     heading: game::heading(ptr),
@@ -1960,8 +1961,12 @@ impl Sync {
             let dist = s.pos.distance(my_pos);
             let Some((h, ptr)) = ped_valid(o.handle) else {
                 o.handle = None;
-                if !s.dead && dist < 200.0 && game::ped_slots_free() > PED_POOL_RESERVE && game::request_model(s.model) {
-                    let c = Cmd::new(op::CREATE_CHAR).i(8).i(s.model as i32).f(s.pos.x).f(s.pos.y).f(s.pos.z - 1.0).out(0).run().handle(0);
+                if !s.dead && dist < 200.0 && game::ped_slots_free() > PED_POOL_RESERVE {
+                    let model = if s.special != 0 { story_character(s.special).unwrap_or(CJ_STAND_IN) } else { s.model };
+                    if !game::request_model(model) {
+                        continue;
+                    }
+                    let c = Cmd::new(op::CREATE_CHAR).i(8).i(model as i32).f(s.pos.x).f(s.pos.y).f(s.pos.z - 1.0).out(0).run().handle(0);
                     if let Some((c, _)) = ped_valid(Some(c)) {
                         // damage is decided on the owner's game
                         if s.story {
@@ -1981,7 +1986,7 @@ impl Sync {
                         o.handle = Some(c);
                         o.weapon = 0;
                     }
-                    game::release_model(s.model);
+                    game::release_model(model);
                 }
                 continue;
             };
@@ -3141,6 +3146,28 @@ fn custom_model(name: &str) -> Option<u16> {
         return None;
     }
     Some(model)
+}
+
+/// Slots for our copies of the host's characters: the ones missions use, as
+/// ours has none of its own on then.
+const STORY_SLOTS: std::ops::RangeInclusive<u8> = 1..=5;
+
+/// Model id for one of the story's characters, by the key of their name.
+fn story_character(key: u32) -> Option<u16> {
+    let model = |slot: u8| 290 + slot as u16 - 1;
+    let loaded = |slot: u8| Cmd::new(op::HAS_SPECIAL_CHARACTER_LOADED).i(slot as i32).run().cond;
+    // (a script of ours can have changed who's in them)
+    let slot = match STORY_SLOTS.clone().find(|s| game::special_key(model(*s)) == key) {
+        Some(s) => s,
+        None => STORY_SLOTS.clone().find(|s| !game::has_file(model(*s))).or_else(|| STORY_SLOTS.clone().find(|s| !game::model_in_use(model(*s))))?,
+    };
+    if game::special_key(model(slot)) != key || !loaded(slot) {
+        let name = game::special_name(key)?;
+        crate::log!("story: {name} is character {slot} here");
+        Cmd::new(op::LOAD_SPECIAL_CHARACTER).i(slot as i32).s(&name).run();
+        Cmd::new(op::LOAD_ALL_MODELS_NOW).run();
+    }
+    loaded(slot).then(|| model(slot))
 }
 
 /// A saved look: CJ's exactly as he was, haircut and tattoos too.
