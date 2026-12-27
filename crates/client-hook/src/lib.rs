@@ -77,6 +77,10 @@ extern "C" fn hk_open_file(name: *const std::ffi::c_char, mode: *const std::ffi:
         }
         let err = windows_sys::Win32::Foundation::GetLastError();
         let n = c_str(name as usize);
+        // The load and save screens try all eight saves: an empty slot is normal.
+        if n.contains("\\GTASAsf") && c_str(mode as usize).starts_with('r') {
+            return f;
+        }
         let mut cwd = [0u16; 300];
         let len = windows_sys::Win32::System::Environment::GetCurrentDirectoryW(cwd.len() as u32, cwd.as_mut_ptr()) as usize;
         let cwd = String::from_utf16_lossy(&cwd[..len.min(cwd.len())]);

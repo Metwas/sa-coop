@@ -413,6 +413,23 @@ pub const PED_CREATED_BY: usize = 0x484;
 /// model/texture keys, then fat and muscle floats). Verified in CClothes::RebuildPlayer (0x5A82C0).
 pub const PED_PLAYER_DATA: usize = 0x480;
 pub const VEH_PASSENGERS: usize = 0x464; // 8 x CPed*
+/// CPed::m_pIntelligence; its task manager is at +4: five primary task
+/// pointers (hit reactions, events x2, scripted/chosen, default), then six
+/// secondary ones (attack, duck, say, facial, partial anim, IK).
+const PED_INTELLIGENCE: usize = 0x47C;
+
+/// Just standing there: not climbing, falling, getting in a car, shooting or
+/// ducking. Tasks keep pointers to the animations of the current model, so
+/// this is when it's safe to change it.
+pub unsafe fn standing_idle(ped: usize) -> bool {
+    let brain: usize = read(ped + PED_INTELLIGENCE);
+    if brain < 0x10000 || read::<f32>(ped + PED_HEALTH) <= 0.0 {
+        return false;
+    }
+    let task = |i: usize| read::<usize>(brain + 4 + i * 4);
+    let busy = (0..4).any(|i| task(i) != 0) || task(5) != 0 || task(6) != 0;
+    !busy && task(4) != 0 && velocity(ped).length() < 0.2
+}
 
 pub fn ped_handle(ptr: usize) -> Option<Handle> {
     unsafe { Pool::peds()?.handle_of(ptr) }

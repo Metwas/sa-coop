@@ -44,8 +44,7 @@ const PED_SPAWN_RADIUS: f32 = 110.0;
 const MAX_LOCAL_PEDS: usize = 30;
 const PED_POOL_RESERVE: i32 = 35;
 const PED_DESPAWN_RADIUS: f32 = 150.0;
-/// Remote CJ players can't be a second CPlayerPed without deep engine patches,
-/// so others see them as a Grove Street Families member.
+/// Shown in place of a remote CJ until we can build him in his own clothes.
 const CJ_STAND_IN: u16 = 105;
 const VK_F: i32 = 0x46;
 const VK_RETURN: i32 = 0x0D;
@@ -256,6 +255,8 @@ pub struct Sync {
     last_purge: Instant,
     /// local player is CJ, on foot: we can build clothed CJ models this frame
     can_build_cj: bool,
+    /// last time we turned into CJ to build one (see `as_cj`)
+    last_as_cj: Instant,
     last_status: Instant,
     net_peds: HashMap<u32, NetPedLocal>,
     /// peds spawned from the mod menu (kept by the ped purge)
@@ -393,6 +394,7 @@ impl Sync {
             power_time: Instant::now(),
             last_purge: past,
             can_build_cj: false,
+            last_as_cj: past,
             last_status: past,
             net_peds: HashMap::new(),
             menu_peds: vec![],
@@ -480,7 +482,12 @@ impl Sync {
         crate::SWALLOW_ENTER.store(car_near || self.f_latch, Ordering::Relaxed);
 
         stage!(format!("in_car={in_car} car={car:?}"));
-        self.can_build_cj = !in_car && unsafe { game::model(me_ptr) } == 0 && !self.menu.open;
+        // Building one takes a CJ body: ours, or if we're someone else, ours
+        // after changing into him for a moment.
+        self.can_build_cj = !in_car
+            && !self.menu.open
+            && (unsafe { game::model(me_ptr) } == 0
+                || (self.last_as_cj.elapsed() > Duration::from_secs(1) && unsafe { game::standing_idle(me_ptr) }));
         self.update_menu(pchar, me_ptr, car);
         self.update_local(pchar, me_ptr, car);
         {
@@ -926,16 +933,7 @@ impl Sync {
                 self.appearance = o.look.clone();
                 let weapons = unsafe { game::weapons(me) };
                 wear(&self.appearance);
-                // (changing model can drop them)
-                if let Some(me) = game::player_ped() {
-                    let left = unsafe { game::weapons(me) }.0;
-                    for (ty, ammo) in weapons.0.iter().filter(|w| w.0 != 0 && !left.iter().any(|l| l.0 == w.0)) {
-                        if let Some((model, _)) = profiles::weapon(*ty) {
-                            game::load_model(model);
-                            Cmd::new(op::GIVE_WEAPON_TO_CHAR).i(pchar).i(*ty as i32).i((*ammo).clamp(1, 99_999) as i32).run();
-                        }
-                    }
-                }
+                give_back_weapons(pchar, &weapons.0);
                 *self.net.current_appearance.lock().unwrap() = Some(self.appearance.clone());
                 self.net.send(ClientMsg::SetAppearance(self.appearance.clone()), true);
                 self.menu.notify(format!("Wearing {name}"));
@@ -2720,7 +2718,8 @@ impl Sync {
     fn update_remote_players(&mut self, my_pos: Vec3) {
         let vehicles = &self.vehicles;
         let can_build_cj = self.can_build_cj;
-        let local_is_cj = game::player_ped().is_some_and(|p| unsafe { game::model(p) } == 0);
+        let look = &self.appearance;
+        let last_as_cj = &mut self.last_as_cj;
         let mut upgraded = false;
         for rp in self.players.values_mut() {
             if ped_valid(rp.ped).is_none() {
@@ -2739,7 +2738,7 @@ impl Sync {
             if ped_valid(rp.ped).is_none() {
                 rp.ped = None;
                 if dist < SPAWN_RADIUS {
-                    spawn_remote_ped(rp, anchor, can_build_cj && !upgraded, local_is_cj);
+                    spawn_remote_ped(rp, anchor, can_build_cj && !upgraded, look, last_as_cj);
                     upgraded |= rp.appearance.skin == CJ_SKIN && !rp.generic_cj;
                 }
                 continue;
@@ -2748,7 +2747,7 @@ impl Sync {
             // we can (one per frame; only while they're on foot).
             if rp.generic_cj && can_build_cj && !upgraded {
                 destroy_remote_ped(rp);
-                spawn_remote_ped(rp, anchor, true, local_is_cj);
+                spawn_remote_ped(rp, anchor, true, look, last_as_cj);
                 upgraded = true;
                 // driving: straight back into the seat, no walk-up animation
                 if let (Some(((vh, _), seat)), Some((ped, _))) = (seat_vehicle, ped_valid(rp.ped)) {
@@ -3105,6 +3104,43 @@ fn wear(look: &Appearance) {
     Cmd::new(op::BUILD_PLAYER_MODEL).i(0).run();
 }
 
+/// Changing model can drop weapons: hand back the ones that went missing.
+fn give_back_weapons(pchar: Handle, had: &[(u8, u32)]) {
+    let Some(me) = game::player_ped() else { return };
+    let left = unsafe { game::weapons(me) }.0;
+    for (ty, ammo) in had.iter().filter(|w| w.0 != 0 && !left.iter().any(|l| l.0 == w.0)) {
+        if let Some((model, _)) = crate::profiles::weapon(*ty) {
+            game::load_model(model);
+            Cmd::new(op::GIVE_WEAPON_TO_CHAR).i(pchar).i(*ty as i32).i((*ammo).clamp(1, 99_999) as i32).run();
+        }
+    }
+}
+
+/// Run `f` with the local player as CJ, then turn them back into `look`. It
+/// all happens inside one frame, so it's never drawn.
+fn as_cj<T>(look: &Appearance, f: impl FnOnce() -> T) -> Option<T> {
+    let me = game::player_ped()?;
+    let model = unsafe { game::model(me) };
+    if model == 0 {
+        return Some(f());
+    }
+    let pchar = game::ped_handle(me)?;
+    let (weapons, held) = unsafe { game::weapons(me) };
+    Cmd::new(op::SET_PLAYER_MODEL).i(0).i(0).run();
+    let r = f();
+    let back = match look.custom.as_deref().and_then(custom_model) {
+        Some(m) => m,
+        None => {
+            game::load_model(model);
+            model
+        }
+    };
+    Cmd::new(op::SET_PLAYER_MODEL).i(0).i(back as i32).run();
+    give_back_weapons(pchar, &weapons);
+    Cmd::new(op::SET_CURRENT_CHAR_WEAPON).i(pchar).i(held as i32).run();
+    Some(r)
+}
+
 fn apply_local_appearance(app: &Appearance) {
     crate::log!("  apply appearance skin {} ({} clothes, custom {:?})", app.skin, app.clothes.len(), app.custom);
     if let Some(m) = app.custom.as_deref().and_then(custom_model) {
@@ -3129,7 +3165,7 @@ const DEFAULT_CJ_CLOTHES: [(u8, &str, &str); 4] =
 /// Create a CJ ped wearing `app`'s clothes. Every ped keeps its own copy of
 /// its model, so: dress the local player in those clothes, rebuild, create the
 /// ped from the rebuilt CJ model, then restore the local outfit exactly - all
-/// inside one frame. Requires the local player to be CJ and on foot.
+/// inside one frame. Requires the local player to be CJ (see `as_cj`) and on foot.
 fn create_clothed_cj(app: &Appearance, at: Vec3) -> Option<Handle> {
     use crate::mem::{read, write};
     let me = game::player_ped()?;
@@ -3181,7 +3217,8 @@ fn create_clothed_cj(app: &Appearance, at: Vec3) -> Option<Handle> {
     }
 }
 
-fn spawn_remote_ped(rp: &mut RemotePlayer, at: Vec3, can_build_cj: bool, local_is_cj: bool) {
+/// `look` is what the local player looks like, `last_as_cj` when they last had to be CJ for this.
+fn spawn_remote_ped(rp: &mut RemotePlayer, at: Vec3, can_build_cj: bool, look: &Appearance, last_as_cj: &mut Instant) {
     if game::ped_slots_free() < 4 {
         return; // pool full: try next frame rather than crash the game
     }
@@ -3196,7 +3233,10 @@ fn spawn_remote_ped(rp: &mut RemotePlayer, at: Vec3, can_build_cj: bool, local_i
     }
     if h.is_none() && rp.appearance.skin == CJ_SKIN {
         if can_build_cj {
-            h = create_clothed_cj(&rp.appearance, at);
+            if game::player_ped().is_some_and(|me| unsafe { game::model(me) } != 0) {
+                *last_as_cj = Instant::now();
+            }
+            h = as_cj(look, || create_clothed_cj(&rp.appearance, at)).flatten();
             if h.is_some() {
                 crate::log!("{}: CJ built with {} clothing item(s)", rp.name, rp.appearance.clothes.len());
             }
@@ -3206,7 +3246,6 @@ fn spawn_remote_ped(rp: &mut RemotePlayer, at: Vec3, can_build_cj: bool, local_i
     // Can't dress them right now (we're in a car, the menu is open...): a
     // stand-in for a moment, rebuilt in their real outfit as soon as we can.
     // (Cloning our own CJ showed them wearing *our* clothes.)
-    let _ = local_is_cj;
     let model = if rp.appearance.skin == CJ_SKIN { CJ_STAND_IN } else { rp.appearance.skin };
     let h = h.unwrap_or_else(|| {
         game::load_model(model);
