@@ -35,7 +35,7 @@ cargo test --release -p launcher                             # GPU previews agai
 
 ## Rules
 
-- **Bump `PROTOCOL_VERSION`** (`protocol/src/lib.rs`, now 16) when any message changes. All players and the server then need the new build.
+- **Bump `PROTOCOL_VERSION`** (`protocol/src/lib.rs`, now 17) when any message changes. All players and the server then need the new build.
 - Addresses are for 1.0 US. Check what's at a hook site before patching it, and leave the feature off if it isn't what's expected.
 - `Detour` turns itself off to call the original function. Never hold a lock across a call into the game: hooks can re-enter.
 - Game text functions keep the pointer they're given: pass memory that stays put (`keep_text` in `story.rs`).
@@ -66,17 +66,20 @@ The approach was learned from [Karimov-Akbar/sa-coop](https://github.com/Karimov
 - After changing a model's paint or parts, call `Turntable::redraw()`. Textures are reused by `Arc` identity.
 - It repaints every frame only while the window has focus.
 
-## Where things stand (2026-12-23)
+## Where things stand (2026-12-27)
 
-Branch `features/mission-sync`, not pushed or merged:
+`features/mission-sync` is merged into `main` (version 0.2.0, protocol 17).
 
-- **Linked missions:** server side tested with simulated clients; the DLL is **only type-checked, never run in the game**. Riskiest: cutscenes, riding in mission cars, being moved along with the host.
-- **GPU previews:** match the software renderer on nine character skins, about 0.1 ms a picture instead of 4-8 (RX 7900 XT). Not tried on real vehicles, nor in the real window (only offscreen).
+- **Linked missions:** played in two real games on one PC, on Drive-By (`sweet4`): waiting at the marker, the start, the cutscene and skipping it, texts, target blips, mission people and car, moving along with the host, failing. **Not tried:** passing a mission, a cutscene left to finish, shooting mission people, a partner riding in a mission car, a partner who isn't CJ, two PCs.
+- Special characters (Sweet, Ryder...; models 290-299) are slots each game fills for itself, so `OwnedPed::special` says who it is and the partner loads them into a slot of its own (`story_character`). Asking the game for a model with no file hangs it for good: `load_model` and `request_model` check `has_file`.
+- Another player's CJ can be built while we're in a car, if we're CJ too. Someone else driving still sees the stand-in (a Grove member) until they stop and get out.
+- **GPU previews:** match the software renderer on nine character skins. Not looked at on real vehicles, nor in the real window.
 
 Next:
 
-1. Build with mingw and play an early mission with a cutscene and a drive on two PCs. Compare both `client.log`s, lines mentioning `story`.
-2. Look at several vehicles in the Vehicles tab, windows especially.
-3. Fix what that turns up, then consider the limits above (objectives for either player, timers).
-4. Traffic: the owner has seen a car that's been hit drive off differently on the two screens. Traffic is simulated by the server; check whether this still happens.
-5. The README's "Status" section is out of date: it says the DLL is untested in the game and that weapons and chat aren't synced, which later work and the rest of the README contradict.
+1. Play a mission through on two PCs and compare both `client.log`s, lines mentioning `story`.
+2. The mission's title ("Drive-By") only shows for the host: the trigger script prints it before the mission starts, when `story_speaks` is still false.
+3. Look at several vehicles in the Vehicles tab, windows especially.
+4. Fix what that turns up, then consider the limits above (objectives for either player, timers).
+5. Traffic: the owner has seen a car that's been hit drive off differently on the two screens. Traffic is simulated by the server; check whether this still happens.
+6. The README's "Status" section is out of date: it says the DLL is untested in the game and that weapons and chat aren't synced, which later work and the rest of the README contradict.
