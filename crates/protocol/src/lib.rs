@@ -6,12 +6,13 @@
 //! state (positions, traffic) is sent unreliable and simply superseded.
 
 pub mod interp;
+pub mod story;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ops::{Add, Mul, RangeInclusive, Sub};
 use std::time::{Duration, Instant};
 
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;
 pub const DEFAULT_PORT: u16 = 7777;
 /// LAN discovery broadcasts a `Discover` to every port in this range.
 pub const DISCOVERY_PORTS: RangeInclusive<u16> = 7777..=7786;
@@ -126,6 +127,9 @@ pub struct OwnedPed {
     pub firing: bool,
     pub aim: Vec3,
     pub dead: bool,
+    /// one of the story mission's people (they can be hurt by everyone)
+    pub story: bool,
+    pub seat: Option<(VehicleId, Seat)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -437,6 +441,19 @@ pub enum ClientMsg {
     TuneVehicle { id: VehicleId, colors: [u8; 2], tuning: Tuning },
     /// A server pedestrian died in our game.
     PedKilled { id: u32 },
+    /// Story host only: what its mission looks like now.
+    StoryState(story::StoryState),
+    /// Story host only: number `n` (from 1) of this run of its game.
+    StoryEvent { run: u32, n: u32, event: story::StoryEvent },
+    /// Story host only: the mission's people. `alive` lists them all, `peds` may be a part.
+    StoryPeds { alive: Vec<u16>, peds: Vec<OwnedPed> },
+    /// We hurt someone else's ped; its owner's game applies it.
+    OwnedPedHit { owner: PlayerId, id: u16, damage: f32 },
+    /// Story host only: one of the mission's cars. `npcs`: who of the mission's
+    /// people sits in it, bit 0 the driver, bit 1 the first passenger...
+    ShareVehicle { tag: i32, vehicle: VehicleRef, npcs: u16 },
+    /// The mission's done with it; `gone`: it no longer exists.
+    UnshareVehicle { id: VehicleId, gone: bool },
     Ping { t: u64 },
     Bye,
 }
@@ -500,6 +517,15 @@ pub enum ServerMsg {
     PedsRemoved(Vec<u32>),
     /// Someone killed this pedestrian: kill your copy too.
     PedKilled { id: u32 },
+    /// Whose game runs the story.
+    StoryHost { id: Option<PlayerId> },
+    StoryState(story::StoryState),
+    StoryEvent { run: u32, n: u32, event: story::StoryEvent },
+    StoryPeds { owner: PlayerId, alive: Vec<u16>, peds: Vec<OwnedPed> },
+    /// Someone hurt your ped `id`.
+    OwnedPedHit { id: u16, damage: f32 },
+    /// The car you shared as `tag` is known as this.
+    VehicleShared { tag: i32, info: VehicleInfo },
     MissionMarkers(Vec<MissionMarker>),
     Mission(Option<MissionView>),
     MissionPassed { title: String, reward: i32 },

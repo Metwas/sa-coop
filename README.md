@@ -31,6 +31,19 @@ A co-op multiplayer mod for **GTA San Andreas**, written in Rust.
   ]
   ``` Walk into a mission marker (blip plus sphere) to start one for the whole server.
 
+## Story missions together
+
+One game runs the story: the first player to join the server is the **story host**, and gets it back after a lost connection. Everyone else's game doesn't start story missions of its own while they're connected.
+
+- **Starting:** the host's mission starts when everyone's at the marker. Until then both sides are told who's missing. The host can press **Y** to start at once, which brings the others over.
+- **During:** the others see the host's mission: titles and dialogue, map blips and markers, cutscenes, and the mission's people and cars, which they can shoot, drive and ride in. When the mission moves the host somewhere else, they come along.
+- **Ending:** passed or failed, it ends for everyone, and the others get the same money.
+- **Side activities** (taxi, races, gyms, schools, save points) stay each player's own.
+
+Everyone needs the same version of the mod. What the link does is logged in `sa-coop/client.log` in the game folder, on the lines that mention `story`.
+
+The approach follows [Karimov-Akbar/sa-coop](https://github.com/Karimov-Akbar/sa-coop) (MIT), which targets the same version of the game.
+
 ## Requirements
 
 1. **gta_sa.exe 1.0 US.** The Steam copy is "v3.0" (`gta-sa.exe`, 5,971,456 bytes), which has a different memory layout. Like SA-MP and MTA, this mod targets 1.0 US. Run a San Andreas downgrader so the game folder contains a **`gta_sa.exe` of 14,383,616 bytes**. The launcher's Settings tab shows which version it detects, and the DLL refuses to patch any other version.
@@ -105,7 +118,7 @@ crates/injector     process launcher / DLL injector
 - Other players who chose CJ appear to you as a Grove Street gang member (FAM1). Showing a second, fully clothed CJ needs multi-`CPlayerPed` engine patches (SA-MP-level work). Your own CJ shows your clothes.
 - Weapons, aiming, shooting and damage are not synced yet. Remote peds are invulnerable on your machine.
 - There's no in-game chat input yet. Chat and system messages appear as help text.
-- Story missions from `main.scm` still run single-player on each client. The co-op campaign is the server's mission system.
+- Story missions (see below): only the story host can complete objectives like "go to the marker" or "get in the car", mission timers and pickups don't show for the others, and only the host's save moves on.
 
 ## How sync works
 

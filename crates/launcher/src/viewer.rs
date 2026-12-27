@@ -1,16 +1,13 @@
-//! The 3D previews: drag to turn, scroll to zoom. Drawn in software by
-//! `gamedata::model`, shown as an ordinary image.
+//! The 3D previews: drag to turn, scroll to zoom. Drawn on the GPU (`gpu.rs`)
+//! at the screen's own rate.
 
-use eframe::egui::{self, Color32, CornerRadius, Sense, TextureHandle, TextureOptions, Vec2};
+use crate::gpu::{Gpu, Stage};
+use eframe::egui::{self, emath::GuiRounding, Color32, CornerRadius, Sense, Vec2};
 use gamedata::model::{Character, Picture, View, Wardrobe};
 use gamedata::{GameInstall, PedModel};
 use protocol::{Appearance, CJ_SKIN};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-
-const FRAME: Duration = Duration::from_millis(33);
-/// Largest picture drawn, in pixels (it's stretched beyond that).
-const MAX_PIXELS: f32 = 600_000.0;
+use std::sync::Arc;
 
 /// A model you can turn and look at.
 pub struct Turntable {
@@ -20,22 +17,23 @@ pub struct Turntable {
     animated: bool,
     /// turns slowly until first touched
     spinning: bool,
-    texture: Option<TextureHandle>,
-    started: Instant,
-    last: Instant,
-    /// what the picture shows, and when it was drawn
-    drawn: Option<(Instant, [usize; 2], View)>,
+    /// seconds into the animation
+    time: f64,
+    stage: Stage,
+    /// the model changed since the stage got it
+    stale: bool,
+    /// what the picture shows
+    drawn: Option<([u32; 2], View, f64)>,
 }
 
 impl Turntable {
-    pub fn new(home: View, animated: bool) -> Self {
-        let now = Instant::now();
-        Turntable { home, view: home, animated, spinning: true, texture: None, started: now, last: now, drawn: None }
+    pub fn new(gpu: Arc<Gpu>, home: View, animated: bool) -> Self {
+        Turntable { home, view: home, animated, spinning: true, time: 0.0, stage: Stage::new(gpu), stale: true, drawn: None }
     }
 
     /// The model changed.
     pub fn redraw(&mut self) {
-        self.drawn = None;
+        self.stale = true;
     }
 
     /// Fills the rest of `ui`; says `missing` if there's no model.
@@ -45,16 +43,20 @@ impl Turntable {
         let backdrop = if ui.visuals().dark_mode { Color32::from_gray(30) } else { Color32::from_gray(222) };
         ui.painter().rect_filled(rect, CornerRadius::same(12), backdrop);
 
+        // no need to animate behind the game
         let focused = ui.input(|i| i.focused);
-        let dt = self.last.elapsed().as_secs_f32().min(0.1);
-        self.last = Instant::now();
+        // the time between two pictures on screen, not between two calls of this
+        let dt = ui.input(|i| i.stable_dt).min(0.1);
         if resp.dragged() {
             let d = resp.drag_delta();
             self.view.yaw += d.x * 0.012;
             self.view.pitch = (self.view.pitch + d.y * 0.006).clamp(-0.5, 1.2);
             self.spinning = false;
         } else if self.spinning && focused {
-            self.view.yaw += dt * 0.5;
+            self.view.yaw = (self.view.yaw + dt * 0.5) % std::f32::consts::TAU;
+        }
+        if self.animated && focused {
+            self.time += dt as f64;
         }
         if resp.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta().y);
@@ -64,41 +66,33 @@ impl Turntable {
             self.view = self.home;
             self.spinning = false;
         }
-        let resp = resp.on_hover_cursor(egui::CursorIcon::Grab);
+        resp.on_hover_cursor(egui::CursorIcon::Grab);
 
         let Some(model) = model else {
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, missing, egui::FontId::proportional(14.0), ui.visuals().weak_text_color());
             return;
         };
-        let px = rect.size() * ui.ctx().pixels_per_point();
-        let px = px * (MAX_PIXELS / (px.x * px.y)).sqrt().min(1.0);
-        let size = [px.x.max(16.0) as usize, px.y.max(16.0) as usize];
-        // at a steady rate, however often the window itself repaints (mouse
-        // movement), and not at all while nothing moves
-        let mut waiting = false;
-        let current = self.drawn.is_some_and(|(at, s, v)| {
-            let same = s == size && v == self.view && !self.animated;
-            let soon = s == size && at.elapsed() < FRAME.mul_f32(0.8);
-            waiting = soon && !same;
-            same || soon
-        });
-        if !current {
-            self.drawn = Some((Instant::now(), size, self.view));
-            let picture = model.render(size[0], size[1], self.view, self.started.elapsed().as_secs_f32());
-            let image = egui::ColorImage::from_rgba_premultiplied(size, &picture);
-            match &mut self.texture {
-                Some(t) => t.set(image, TextureOptions::LINEAR),
-                None => self.texture = Some(ui.ctx().load_texture("model", image, TextureOptions::LINEAR)),
-            }
+        if std::mem::take(&mut self.stale) {
+            self.stage.load(model);
+            self.drawn = None;
         }
-        if let Some(t) = &self.texture {
+        // a pixel of the picture is a pixel of the screen
+        let ppp = ui.ctx().pixels_per_point();
+        let rect = rect.round_to_pixels(ppp);
+        let px = (rect.size() * ppp).round();
+        let now = ([px.x.max(16.0) as u32, px.y.max(16.0) as u32], self.view, self.time);
+        // the window also repaints for other reasons: nothing moved, nothing to draw
+        if self.drawn != Some(now) {
+            self.drawn = Some(now);
+            self.stage.draw(model, now.0, self.view, self.time as f32);
+        }
+        if let Some(t) = self.stage.picture() {
             let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-            ui.painter().image(t.id(), rect, uv, Color32::WHITE);
+            ui.painter().image(t, rect, uv, Color32::WHITE);
         }
         ui.vertical_centered(|ui| ui.weak("Drag to turn · scroll to zoom · double-click to reset"));
-        // no need to animate behind the game
-        if waiting || resp.dragged() || (focused && (self.animated || self.spinning)) {
-            ui.ctx().request_repaint_after(FRAME);
+        if focused && (self.animated || self.spinning) {
+            ui.ctx().request_repaint(); // the next one, at the screen's pace
         }
     }
 }
@@ -113,8 +107,8 @@ pub struct Viewer {
 }
 
 impl Viewer {
-    pub fn new() -> Self {
-        Viewer { wardrobe: None, shown: None, character: None, turntable: Turntable::new(View { yaw: 0.0, pitch: 0.05, zoom: 1.0 }, true) }
+    pub fn new(gpu: Arc<Gpu>) -> Self {
+        Viewer { wardrobe: None, shown: None, character: None, turntable: Turntable::new(gpu, View { yaw: 0.0, pitch: 0.05, zoom: 1.0 }, true) }
     }
 
     fn load(&mut self, game: &GameInstall, dir: &str, look: &Appearance, peds: &[PedModel]) {

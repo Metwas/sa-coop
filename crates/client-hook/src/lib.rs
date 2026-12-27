@@ -17,6 +17,7 @@ mod powers;
 mod profiles;
 mod menu;
 mod sounds;
+mod story;
 mod swaps;
 mod sync;
 mod vehicle_mods;
@@ -310,6 +311,7 @@ fn init(hinst: *mut c_void) {
     FPS_LIMIT.store(cfg.fps_limit as usize, Ordering::Relaxed);
     crate::log!("frame limit: {}", cfg.fps_limit);
     intro::skip();
+    story::install();
     hud::install();
     handling::install(dir.join("handling.cfg"));
     vehicle_mods::install(&dir.join("vehicles.img"));

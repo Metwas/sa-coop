@@ -18,6 +18,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
+mod linked;
+
 const SEND_EVERY: Duration = Duration::from_millis(50);
 
 /// Whose updates a car follows: its player driver, else the player who owns
@@ -158,7 +160,15 @@ struct OwnedLocal {
     shooting: bool,
 }
 
+impl OwnedLocal {
+    fn new(state: protocol::OwnedPed) -> OwnedLocal {
+        let now = Instant::now();
+        OwnedLocal { state, time: now, handle: None, task_time: now - Duration::from_secs(10), task_target: Vec3::ZERO, weapon: 0, shooting: false }
+    }
+}
+
 pub struct Sync {
+    linked: linked::Linked,
     /// chat line being typed (T opens, Enter sends, Esc cancels)
     chat: Option<String>,
     chat_keys: Vec<bool>,
@@ -296,7 +306,7 @@ fn veh_valid(h: Option<Handle>) -> Option<(Handle, usize)> {
 }
 
 fn is_state_msg(m: &ServerMsg) -> bool {
-    matches!(m, ServerMsg::PlayerOnFoot { .. } | ServerMsg::Vehicles(_) | ServerMsg::Traffic(_) | ServerMsg::Mission(_) | ServerMsg::Info(_) | ServerMsg::Pong { .. })
+    matches!(m, ServerMsg::PlayerOnFoot { .. } | ServerMsg::Vehicles(_) | ServerMsg::Traffic(_) | ServerMsg::Mission(_) | ServerMsg::Info(_) | ServerMsg::Pong { .. } | ServerMsg::StoryState(_) | ServerMsg::StoryPeds { .. })
 }
 
 impl Sync {
@@ -322,6 +332,7 @@ impl Sync {
             vehicle_list.iter().map(|v| (v.id, (v.name.to_ascii_lowercase(), v.kind.to_ascii_lowercase()))).collect();
         crate::log!("mod menu: {} skins, {} clothing items, {} tuning parts (F7)", peds.len(), clothes.len(), tuning_data.parts.len());
         Sync {
+            linked: linked::Linked::new(),
             net,
             appearance,
             my_id: None,
@@ -509,6 +520,7 @@ impl Sync {
             self.f_since = None;
         }
         let my_pos = unsafe { game::position(me_ptr) };
+        self.update_linked(me_ptr, pchar);
         self.check_outfit(me_ptr);
         self.update_saving(pchar, car.is_some());
         self.send_owned_peds();
@@ -1174,6 +1186,7 @@ impl Sync {
             ServerMsg::Welcome { your_id, server_name, master, spawn } => {
                 crate::log!("welcome: id {your_id} on '{server_name}' (master: {master})");
                 let reconnect = self.my_id.is_some();
+                self.relink_story();
                 self.my_id = Some(your_id);
                 self.spawn = Some(spawn);
                 if reconnect {
@@ -1369,21 +1382,13 @@ impl Sync {
             ServerMsg::OwnedPeds { owner, peds } => {
                 let now = Instant::now();
                 for p in &peds {
-                    let e = self.owned.entry((owner, p.id)).or_insert_with(|| OwnedLocal {
-                        state: *p,
-                        time: now,
-                        handle: None,
-                        task_time: now - Duration::from_secs(10),
-                        task_target: Vec3::ZERO,
-                        weapon: 0,
-                        shooting: false,
-                    });
+                    let e = self.owned.entry((owner, p.id)).or_insert_with(|| OwnedLocal::new(*p));
                     e.state = *p;
                     e.time = now;
                 }
                 // ones the owner no longer lists are gone
                 for ((o, id), e) in self.owned.iter_mut() {
-                    if *o == owner && !peds.iter().any(|p| p.id == *id) {
+                    if *o == owner && !e.state.story && !peds.iter().any(|p| p.id == *id) {
                         e.time = now - Duration::from_secs(60);
                     }
                 }
@@ -1531,6 +1536,12 @@ impl Sync {
                     game::help_message(&line);
                 }
             }
+            ServerMsg::StoryHost { id } => self.on_story_host(id),
+            ServerMsg::StoryState(s) => self.on_story_state(s),
+            ServerMsg::StoryEvent { run, n, event } => self.on_story_event(run, n, event),
+            ServerMsg::StoryPeds { owner, alive, peds } => self.on_story_peds(owner, alive, peds),
+            ServerMsg::OwnedPedHit { id, damage } => self.on_ped_hit(id, damage),
+            ServerMsg::VehicleShared { tag, info } => self.on_vehicle_shared(tag, info),
             ServerMsg::Info(_) | ServerMsg::Pong { .. } => {}
         }
     }
@@ -1918,6 +1929,8 @@ impl Sync {
                     firing,
                     aim: pos + Vec3::new(f.x, f.y, 0.0) * 20.0,
                     dead: Cmd::new(op::IS_CHAR_DEAD).i(h).run().cond,
+                    story: false,
+                    seat: None,
                 });
             }
         }
@@ -1939,6 +1952,9 @@ impl Sync {
             }
             true
         });
+        let mut hits = self.ped_hits();
+        let me = game::player_ped().unwrap_or(0);
+        let my_car = if me != 0 { unsafe { crate::mem::read::<usize>(me + game::PED_VEHICLE) } } else { 0 };
         for o in self.owned.values_mut() {
             let s = o.state;
             let dist = s.pos.distance(my_pos);
@@ -1948,7 +1964,19 @@ impl Sync {
                     let c = Cmd::new(op::CREATE_CHAR).i(8).i(s.model as i32).f(s.pos.x).f(s.pos.y).f(s.pos.z - 1.0).out(0).run().handle(0);
                     if let Some((c, _)) = ped_valid(Some(c)) {
                         // damage is decided on the owner's game
-                        Cmd::new(op::SET_CHAR_PROOFS).i(c).b(true).b(true).b(true).b(true).b(true).run();
+                        if s.story {
+                            // ... but it lands here, to be counted and passed on
+                            Cmd::new(op::SET_CHAR_PROOFS).i(c).b(false).b(true).b(false).b(true).b(false).run();
+                            Cmd::new(op::SET_CHAR_SUFFERS_CRITICAL_HITS).i(c).b(false).run();
+                            if let Some(p) = game::ped_ptr(c) {
+                                unsafe {
+                                    crate::mem::write::<f32>(p + game::PED_MAX_HEALTH, STANDIN_HEALTH);
+                                    crate::mem::write::<f32>(p + game::PED_HEALTH, STANDIN_HEALTH);
+                                }
+                            }
+                        } else {
+                            Cmd::new(op::SET_CHAR_PROOFS).i(c).b(true).b(true).b(true).b(true).b(true).run();
+                        }
                         Cmd::new(op::SET_CHAR_HEADING).i(c).f(deg(s.heading)).run();
                         o.handle = Some(c);
                         o.weapon = 0;
@@ -1968,6 +1996,28 @@ impl Sync {
                     Cmd::new(op::SET_CHAR_HEALTH).i(h).i(0).run();
                 }
                 continue;
+            }
+            if s.story {
+                Self::note_ped_hit(&mut hits, s.id, ptr, me, my_car);
+                let in_car = Cmd::new(op::IS_CHAR_IN_ANY_CAR).i(h).run().cond;
+                match s.seat.map(|(id, seat)| (self.vehicles.get(&id).and_then(|v| veh_valid(v.handle)), seat)) {
+                    Some((Some((car, vp)), seat)) => {
+                        let at = match seat {
+                            Seat::Driver => game::VEH_DRIVER,
+                            Seat::Passenger(i) => game::VEH_PASSENGERS + (i as usize).min(MAX_PASSENGERS - 1) * 4,
+                        };
+                        if !in_car && unsafe { crate::mem::read::<usize>(vp + at) } == 0 {
+                            warp_into(h, car, seat);
+                        }
+                        continue;
+                    }
+                    Some((None, _)) => continue, // its car isn't here yet
+                    None if in_car => {
+                        Cmd::new(op::WARP_CHAR_FROM_CAR_TO_COORD).i(h).f(s.pos.x).f(s.pos.y).f(s.pos.z).run();
+                        continue;
+                    }
+                    None => {}
+                }
             }
             if s.weapon != o.weapon {
                 if s.weapon == 0 {
@@ -2017,6 +2067,7 @@ impl Sync {
                 Cmd::new(op::SET_CHAR_HEADING).i(h).f(deg(s.heading)).run();
             }
         }
+        self.keep_ped_hits(hits);
     }
 
     /// Feed the blended (slightly delayed) state of every remote player and
@@ -2491,8 +2542,14 @@ impl Sync {
         // In a car the server doesn't know we're in (e.g. put there by a story script).
         if let (Some(h), None, None, None) = (car, self.my_seat, self.entering.as_ref(), self.pending_req.as_ref()) {
             if self.auto_register_at.elapsed() > Duration::from_secs(2) {
-                self.auto_register_at = Instant::now();
-                self.request_enter_handle(h, true);
+                let driving = game::vehicle_ptr(h).is_some_and(|v| unsafe { crate::mem::read::<usize>(v + game::VEH_DRIVER) } == me);
+                let npc_drives = self.vehicle_id_by_handle(h).and_then(|id| self.vehicles.get(&id)).is_some_and(|v| v.driver == Some(Occupant::Npc));
+                // A passenger of the mission's driver: once the server knows of
+                // them, or it'd give us the wheel.
+                if driving || npc_drives || crate::story::role() != crate::story::Role::Host {
+                    self.auto_register_at = Instant::now();
+                    self.request_enter_handle(h, driving || !npc_drives);
+                }
             }
         }
 
