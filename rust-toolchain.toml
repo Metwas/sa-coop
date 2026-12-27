@@ -1,0 +1,9 @@
+# Pinned because of the 32-bit Windows client, not the Linux programs.
+# From Rust 1.101, thread-locals on i686-pc-windows-gnu are native TLS, and
+# binutils older than 2.44 (Ubuntu 24.04 has 2.41.90) writes bad relocations for
+# them: sa_coop_client.dll then crashes with 0xc0000005 as soon as it loads.
+# Only raise this once `i686-w64-mingw32-ld --version` is 2.44+ on every build PC.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+targets = ["i686-pc-windows-gnu"]
