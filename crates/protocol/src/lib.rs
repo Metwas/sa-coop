@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ops::{Add, Mul, RangeInclusive, Sub};
 use std::time::{Duration, Instant};
 
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 pub const DEFAULT_PORT: u16 = 7777;
 /// LAN discovery broadcasts a `Discover` to every port in this range.
 pub const DISCOVERY_PORTS: RangeInclusive<u16> = 7777..=7786;
@@ -264,6 +264,23 @@ pub enum Occupant {
     Npc,
 }
 
+/// Someone's car in the mod shop, as they see it, for the others to watch.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct ShopView {
+    pub vehicle: VehicleId,
+    /// the interior: 1 Transfender, 2 Loco Low Co., 3 Wheel Arch Angels
+    pub area: u8,
+    pub cam: Vec3,
+    pub look: Vec3,
+    /// where they drove in
+    pub door: Vec3,
+    /// a story mission is on
+    pub mission: bool,
+}
+
+/// The game has 50 garages.
+pub const GARAGES: usize = 50;
+
 /// Mod-shop state of a vehicle; replicated so everyone sees the same car.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Tuning {
@@ -440,6 +457,12 @@ pub enum ClientMsg {
     /// Mod menu: spawn a vehicle for everyone at `pos`.
     /// `colors` / `tuning` set = a saved garage car (otherwise random colours, stock).
     SpawnVehicle { model: u16, pos: Vec3, heading: f32, colors: Option<[u8; 2]>, tuning: Option<Tuning> },
+    /// Mod menu: take away a car we spawned, if nobody's in it.
+    DiscardVehicle { id: VehicleId },
+    /// What we see in the mod shop, a few times a second; None: we're out again.
+    ModShop(Option<ShopView>),
+    /// Garages near us that our game runs, and whether each is open(ing).
+    Garages(Vec<(u8, bool)>),
     /// Your spawned people / bodyguards, a few times a second.
     OwnedPeds(Vec<OwnedPed>),
     /// Energy blast fired from `from`, exploding at `to`; `charge` 0..=100.
@@ -503,6 +526,10 @@ pub enum ServerMsg {
     /// Everyone's position about once a second, at any distance (map blips).
     PlayerPositions(Vec<(PlayerId, Vec3)>),
     VehicleRemoved { id: VehicleId },
+    /// The car you asked for in the mod menu.
+    Spawned { id: VehicleId },
+    ModShop { id: PlayerId, view: Option<ShopView> },
+    Garages { id: PlayerId, doors: Vec<(u8, bool)> },
     Occupancy {
         vehicle: VehicleId,
         driver: Option<Occupant>,

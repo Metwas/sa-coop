@@ -40,6 +40,9 @@ pub enum Action {
     WheelFit(usize, Option<bool>),
     GarageSave,
     GarageSpawn(usize),
+    /// spawned vehicles: sit in them at once; take the one before away
+    SpawnInside(bool),
+    SpawnReplace(bool),
     GarageDelete(usize),
     // ---- handling of the vehicle you're in
     HandlingPreset(usize),
@@ -87,12 +90,21 @@ pub fn handling_items(h: Option<(&str, &gamedata::handling::Handling, &gamedata:
     out
 }
 
+/// How the mod menu's vehicles appear: on the pages that spawn them.
+fn spawn_switches() -> [Item; 2] {
+    [
+        Item { label: "Spawn inside it (off: in front)".into(), kind: Kind::ToggleInside },
+        Item { label: "Replace the last one".into(), kind: Kind::ToggleReplace },
+    ]
+}
+
 pub const SETS_LABEL: &str = "Saved sets & outfits";
 pub const GARAGE_LABEL: &str = "Garage";
 
 /// Garage page: save the current car, and every saved car with spawn/delete.
 pub fn garage_items(saved: &[(String, usize)], in_car: bool) -> Vec<Item> {
     let mut out = vec![if in_car { act("Save this vehicle", Action::GarageSave) } else { act("(get in to save)", Action::Noop) }];
+    out.extend(spawn_switches());
     for (i, (label, parts)) in saved.iter().enumerate() {
         out.push(sub(
             &format!("{} {}", i + 1, label),
@@ -210,6 +222,8 @@ enum Kind {
     Act(Action),
     ToggleGod,
     TogglePowers,
+    ToggleInside,
+    ToggleReplace,
     /// 0..1 along, where standard is, and which one
     Slide { at: f32, usual: f32, value: String, id: (usize, usize) },
 }
@@ -282,6 +296,8 @@ pub struct Menu {
     pub open: bool,
     pub god: bool,
     pub powers: bool,
+    pub spawn_inside: bool,
+    pub spawn_replace: bool,
     prev: [bool; KEYS.len()],
     held_since: [Option<Instant>; KEYS.len()],
     last_repeat: Instant,
@@ -292,6 +308,8 @@ impl Menu {
     pub fn new(peds: &[(u16, String)], clothes: &[(u8, String, String, String)], skins: &[String]) -> Menu {
         Menu {
             powers: false,
+            spawn_inside: false,
+            spawn_replace: false,
             root: build(peds, clothes, skins),
             stack: vec![],
             cursor: 0,
@@ -426,6 +444,8 @@ impl Menu {
                 Kind::Act(a) => Some(Some(a.clone())),
                 Kind::ToggleGod => Some(Some(Action::GodMode(!god))),
                 Kind::TogglePowers => Some(Some(Action::Powers(!self.powers))),
+                Kind::ToggleInside => Some(Some(Action::SpawnInside(!self.spawn_inside))),
+                Kind::ToggleReplace => Some(Some(Action::SpawnReplace(!self.spawn_replace))),
                 Kind::Slide { .. } => None,
             };
             match result {
@@ -458,6 +478,8 @@ impl Menu {
                 (Kind::Slide { at, usual, .. }, _) => RowKind::Slider(*at, *usual),
                 (Kind::ToggleGod, _) => RowKind::Switch(self.god),
                 (Kind::TogglePowers, _) => RowKind::Switch(self.powers),
+                (Kind::ToggleInside, _) => RowKind::Switch(self.spawn_inside),
+                (Kind::ToggleReplace, _) => RowKind::Switch(self.spawn_replace),
                 (Kind::Act(Action::BulletproofTyres(_) | Action::CarArmour(_)), Some((on, _))) => RowKind::Switch(on),
                 (Kind::Act(Action::Colour { index, .. } | Action::WheelColour(Some(index))), Some((on, _))) => RowKind::Colour(*index, on),
                 (_, Some((on, _))) => RowKind::Tick(on),
@@ -559,7 +581,10 @@ fn build(peds: &[(u16, String)], clothes: &[(u8, String, String, String)], skins
             sub("Fun", vl(&[(408, "Trashmaster"), (409, "Stretch"), (420, "Taxi"), (423, "Mr Whoopee"), (424, "BF Injection"), (431, "Bus"), (434, "Hotknife"), (437, "Coach"), (442, "Romero"), (444, "Monster"), (457, "Caddy"), (483, "Camper"), (486, "Dozer"), (504, "Bloodring Banger"), (525, "Tow truck"), (530, "Forklift"), (531, "Tractor"), (532, "Combine"), (539, "Vortex"), (545, "Hustler"), (568, "Bandito"), (571, "Kart"), (572, "Mower"), (574, "Sweeper"), (588, "Hotdog")])),
             act("Repair my vehicle", Action::Repair),
             act("Flip my vehicle", Action::Flip),
-        ],
+        ]
+        .into_iter()
+        .chain(spawn_switches())
+        .collect(),
     );
 
     // ---- peds

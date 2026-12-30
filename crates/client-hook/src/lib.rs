@@ -17,6 +17,7 @@ mod powers;
 mod profiles;
 mod menu;
 mod sounds;
+mod garages;
 mod story;
 mod swaps;
 mod sync;
@@ -312,6 +313,7 @@ fn init(hinst: *mut c_void) {
     crate::log!("frame limit: {}", cfg.fps_limit);
     intro::skip();
     story::install();
+    garages::install();
     hud::install();
     handling::install(dir.join("handling.cfg"));
     vehicle_mods::install(&dir.join("vehicles.img"));

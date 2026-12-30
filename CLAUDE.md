@@ -15,7 +15,7 @@ Two-player (or more) co-op for GTA San Andreas PC, **1.0 US exe only**: a server
 | `client-hook` | The in-game DLL, 32-bit Windows |
 | `injector` | Starts the game with the DLL |
 
-In `client-hook`: `game.rs` has addresses, accessors, opcodes and `Cmd` (runs script commands); `mem.rs` patches and detours; `sync.rs` is the per-frame sync; `story.rs` + `sync/linked.rs` are linked missions; `menu.rs` + `hud.rs` are the F7 menu.
+In `client-hook`: `game.rs` has addresses, accessors, opcodes and `Cmd` (runs script commands); `mem.rs` patches and detours; `sync.rs` is the per-frame sync; `story.rs` + `sync/linked.rs` are linked missions; `sync/shop.rs` + `garages.rs` are mod shops, garage doors and the mod menu's spawned cars; `menu.rs` + `hud.rs` are the F7 menu.
 
 ## Build and check
 
@@ -30,12 +30,12 @@ cargo test --release -p launcher                             # GPU previews agai
 - Two dead-code warnings in `client-hook` (`ai_target`, `Spare`) are old.
 - Tests that need the game's files pass silently when no install is found, so green doesn't prove they ran.
 - `SA_MODELS=<dir of .dff/.txd pairs>` makes the launcher's `real_characters` test run; `SA_DUMP=<dir>` saves the pictures as raw RGBA.
-- Server tests use fixed UDP ports (`tests/story.rs`: 17931-17934). Give new ones unused ports.
+- Server tests use fixed UDP ports (`tests/story.rs`: 17931-17935). Give new ones unused ports.
 - In-game log: `<game>/sa-coop/client.log`. Launcher log: `~/.config/sa-coop/launcher.log`.
 
 ## Rules
 
-- **Bump `PROTOCOL_VERSION`** (`protocol/src/lib.rs`, now 18) when any message changes. All players and the server then need the new build.
+- **Bump `PROTOCOL_VERSION`** (`protocol/src/lib.rs`, now 19) when any message changes. All players and the server then need the new build.
 - Addresses are for 1.0 US. Check what's at a hook site before patching it, and leave the feature off if it isn't what's expected.
 - `Detour` turns itself off to call the original function. Never hold a lock across a call into the game: hooks can re-enter.
 - Game text functions keep the pointer they're given: pass memory that stays put (`keep_text` in `story.rs`).
@@ -66,9 +66,9 @@ The approach was learned from [Karimov-Akbar/sa-coop](https://github.com/Karimov
 - After changing a model's paint or parts, call `Turntable::redraw()`. Textures are reused by `Arc` identity.
 - It repaints every frame only while the window has focus.
 
-## Where things stand (2026-12-29)
+## Where things stand (2026-12-30)
 
-Version 0.2.1, protocol 18. `features/mission-sync` is merged into `main`.
+Version 0.3.0, protocol 19. `features/mission-sync` is merged into `main`.
 
 - **Linked missions:** played in two real games on one PC, on Drive-By (`sweet4`): waiting at the marker, the start, the cutscene and skipping it, texts, target blips, mission people and car, moving along with the host, failing. The owner and their brother have since passed it on two PCs. **Not tried:** a cutscene left to finish, shooting mission people, a partner riding in a mission car, a partner who isn't CJ.
 - Special characters (Sweet, Ryder...; models 290-299) are slots each game fills for itself, so `OwnedPed::special` says who it is and the partner loads them into a slot of its own (`story_character`). Asking the game for a model with no file hangs it for good: `load_model` and `request_model` check `has_file`.
@@ -77,6 +77,9 @@ Version 0.2.1, protocol 18. `features/mission-sync` is merged into `main`.
 - **Players out of range** (300 m): the server only sends their map position, so `moved_on` takes their ped and car away instead of leaving them where last seen.
 - **Traffic** stops for what's in its way, on both sides: the server along the car's route (`protocol/src/road.rs`, `traffic::give_way`), the client for things only it knows of (`room_ahead`), which it then reports with `TrafficHeld`. `traffic_stops_for_what_is_in_the_road` simulates it; `SHOW=1` prints each crash. Cars do queue behind someone who stays standing in Grove Street.
 - **Same cars for everyone:** parking places that take any car get an agreed one (`road::parked_car`), and a car's extra parts are picked with the dice seeded by its id (`with_same_luck`). A parked car that one player shares can still have other extra parts for the rest.
+- **Mod shops** (`sync/shop.rs`): the driver's game says so when it's in one of the three interiors, with its camera; riders, mission partners and anyone on foot within 60 m of the door watch along. What the game fits or sprays is read off the car (`share_changes`) and sent as `TuneVehicle`. Tried in two games on *Cesar Vialpando* (`sweet6`), up to coming back out of the shop: paint job, side skirts, wheels, riding and on foot. **Not tried:** the dance after it, Transfender and Wheel Arch Angels.
+- **Garage doors** (`garages.rs`): whoever's game is doing something with a door leads and the others' follow; a mission's own garages follow the host. Tried with a Transfender and the `sweet6` garage, also when the partner's save has it locked. **Not tried:** spray shops, safehouse garages.
+- **Task orders:** the game has room for 128 (`room_for_task` in `game.rs`) and writes outside the table without checking when it's full: that was the crash at 0x571a00. `Cmd::run` leaves out orders that don't fit.
 - **GPU previews:** match the software renderer on nine character skins. Not looked at on real vehicles, nor in the real window.
 
 Next:

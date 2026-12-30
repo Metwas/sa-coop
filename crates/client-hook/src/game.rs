@@ -160,6 +160,8 @@ pub const PHYS_MOVE_SPEED: usize = 0x44; // CVector, units per 1/50 s
 pub const PHYS_TURN_SPEED: usize = 0x50;
 pub const PED_HEALTH: usize = 0x540;
 pub const PED_ARMOR: usize = 0x548;
+/// CVehicle::m_anUpgrades: the models of the 15 parts it can have, -1 for none.
+pub const VEH_UPGRADES: usize = 0x43A;
 pub const VEH_COLOR1: usize = 0x434;
 /// dirt level, 0 (clean) .. 15
 pub const VEH_DIRT: usize = 0x4B0;
@@ -557,6 +559,9 @@ impl Cmd {
         self
     }
     pub fn run(mut self) -> CmdResult {
+        if !room_for_task(&self.code) {
+            return CmdResult { cond: false, vars: [0; 32] };
+        }
         // Padding so a mis-sized read never runs off the buffer.
         self.code.extend_from_slice(&[0u8; 16]);
         let mut rs = [0u8; RS_SIZE];
@@ -658,6 +663,9 @@ pub mod op {
     pub const SET_GROUP_MEMBER: u16 = 0x0631;
     pub const SET_TIME_OF_DAY: u16 = 0x00C0;
     pub const FORCE_WEATHER_NOW: u16 = 0x01B5;
+    pub const SET_FIXED_CAMERA_POSITION: u16 = 0x015F;
+    pub const POINT_CAMERA_AT_POINT: u16 = 0x0160;
+    pub const GET_CURRENT_VEHICLE_PAINTJOB: u16 = 0x0988;
     pub const WARP_CHAR_INTO_CAR: u16 = 0x036A;
     pub const WARP_CHAR_FROM_CAR_TO_COORD: u16 = 0x0362;
     pub const LOAD_ALL_MODELS_NOW: u16 = 0x038B;
@@ -880,4 +888,35 @@ pub fn with_same_luck<T>(seed: u32, f: impl FnOnce() -> T) -> T {
     let out = f();
     srand(after);
     out
+}
+
+/// The orders scripts have given people, until they're done: +0 the opcode, +4 the
+/// event if they haven't got to it yet, +8 the task, +0xC who. With all of them
+/// taken the game writes outside the table and crashes.
+const TASK_ORDERS: usize = 0x00C0_B1E8;
+const TASK_ORDERS_MAX: usize = 128;
+/// Kept free for the game's own scripts.
+const TASK_ORDERS_SPARE: usize = 16;
+
+/// May this command run? Not if it's one more order for someone who hasn't got
+/// to the last ones, or if there's no room for it.
+fn room_for_task(code: &[u8]) -> bool {
+    let op = u16::from_le_bytes([code[0], code[1]]);
+    let task = [op::TASK_PLAY_ANIM, op::TASK_DRIVE_BY, op::TASK_AIM_GUN_AT_COORD, op::TASK_SHOOT_AT_COORD, op::TASK_TOGGLE_DUCK, op::TASK_ENTER_CAR_AS_PASSENGER, op::TASK_ENTER_CAR_AS_DRIVER, op::TASK_GO_STRAIGHT_TO_COORD, op::TASK_LEAVE_ANY_CAR];
+    if !task.contains(&op) || code.len() < 7 || code[2] != 0x01 {
+        return true;
+    }
+    let who = ped_ptr(Handle::from_le_bytes([code[3], code[4], code[5], code[6]])).unwrap_or(0);
+    let (mut free, mut waiting) = (0, 0);
+    for at in (0..TASK_ORDERS_MAX).map(|i| TASK_ORDERS + i * 0x14) {
+        let (event, task, ped): (usize, usize, usize) = unsafe { (read(at + 4), read(at + 8), read(at + 0xC)) };
+        free += (event == 0 && task == 0 && ped == 0) as usize;
+        waiting += (event != 0 && ped != 0 && ped == who) as usize;
+    }
+    let ok = free > TASK_ORDERS_SPARE && waiting < 2;
+    if free <= TASK_ORDERS_SPARE {
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        TOLD.call_once(|| crate::log!("only {free} task orders free: holding back"));
+    }
+    ok
 }

@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 mod linked;
+mod shop;
 
 const SEND_EVERY: Duration = Duration::from_millis(50);
 
@@ -109,6 +110,8 @@ struct NetVehicle {
     target: VehicleState,
     target_time: Instant,
     new_rotation: bool,
+    /// since when our copy hasn't got to where the driver's is
+    off_since: Option<Instant>,
     /// traffic only
     heading: f32,
     speed: f32,
@@ -217,6 +220,7 @@ pub struct Sync {
     handling_dirty: Option<Instant>,
     handling_shown: bool,
     garage_page: Option<(bool, usize)>,
+    shop: shop::Shop,
     menu_ped_info: HashMap<Handle, (u16, u16)>,
     next_owned_id: u16,
     last_owned_send: Instant,
@@ -315,7 +319,7 @@ fn veh_valid(h: Option<Handle>) -> Option<(Handle, usize)> {
 }
 
 fn is_state_msg(m: &ServerMsg) -> bool {
-    matches!(m, ServerMsg::PlayerOnFoot { .. } | ServerMsg::Vehicles(_) | ServerMsg::Traffic(_) | ServerMsg::Mission(_) | ServerMsg::Info(_) | ServerMsg::Pong { .. } | ServerMsg::StoryState(_) | ServerMsg::StoryPeds { .. })
+    matches!(m, ServerMsg::PlayerOnFoot { .. } | ServerMsg::Vehicles(_) | ServerMsg::Traffic(_) | ServerMsg::Mission(_) | ServerMsg::Info(_) | ServerMsg::Pong { .. } | ServerMsg::StoryState(_) | ServerMsg::StoryPeds { .. } | ServerMsg::Garages { .. } | ServerMsg::ModShop { view: Some(_), .. })
 }
 
 impl Sync {
@@ -405,6 +409,7 @@ impl Sync {
             car_shot: past,
             car_combat_sent: (false, past),
             garage_page: None,
+            shop: shop::Shop::new(),
             menu_ped_info: HashMap::new(),
             next_owned_id: 1,
             last_owned_send: past,
@@ -530,6 +535,7 @@ impl Sync {
         }
         let my_pos = unsafe { game::position(me_ptr) };
         self.update_linked(me_ptr, pchar);
+        self.update_shop(me_ptr, pchar, car);
         self.check_outfit(me_ptr);
         self.update_saving(pchar, car.is_some());
         self.send_owned_peds();
@@ -764,6 +770,7 @@ impl Sync {
     // ------------------------------------------------------------- mod menu
 
     fn update_menu(&mut self, pchar: Handle, me: usize, car: Option<Handle>) {
+        (self.menu.spawn_inside, self.menu.spawn_replace) = (self.shop.setup.inside, self.shop.setup.replace);
         self.refresh_tuning_page(car);
         self.refresh_handling_page(car);
         if self.menu.open && !self.garage_fresh {
@@ -1001,7 +1008,6 @@ impl Sync {
         use crate::menu::Action as A;
         let pos = unsafe { game::position(me) };
         let fwd = unsafe { game::forward(me) };
-        let heading = unsafe { game::heading(me) };
         match a {
             A::Heal => {
                 Cmd::new(op::SET_CHAR_HEALTH).i(pchar).i(100).run();
@@ -1071,12 +1077,16 @@ impl Sync {
                 Cmd::new(op::REMOVE_ALL_CHAR_WEAPONS).i(pchar).run();
                 self.menu.notify("Weapons removed");
             }
-            A::Vehicle(model) => {
-                // In front of us, a bit further when already in a vehicle; facing across our path.
-                let dist = if car.is_some() { 9.0 } else { 5.0 };
-                let at = pos + Vec3::new(fwd.x, fwd.y, 0.0) * dist + Vec3::new(0.0, 0.0, 0.5);
-                self.net.send(ClientMsg::SpawnVehicle { model, pos: at, heading: heading + std::f32::consts::FRAC_PI_2, colors: None, tuning: None }, true);
-                self.menu.notify("Spawned: tap F");
+            A::Vehicle(model) => self.spawn_car(me, car.is_some(), model, None, None),
+            A::SpawnInside(on) => {
+                self.shop.setup.inside = on;
+                self.shop.setup.save();
+                self.menu.notify(if on { "You'll be sitting in it" } else { "It'll be in front of you" });
+            }
+            A::SpawnReplace(on) => {
+                self.shop.setup.replace = on;
+                self.shop.setup.save();
+                self.menu.notify(if on { "The last one goes when you spawn another" } else { "Spawned vehicles stay" });
             }
             A::Repair => match car {
                 Some(h) => {
@@ -1119,13 +1129,7 @@ impl Sync {
             }
             A::GarageSpawn(i) => {
                 let Some(g) = self.garage.get(i).cloned() else { return };
-                let dist = if car.is_some() { 9.0 } else { 5.0 };
-                let at = pos + Vec3::new(fwd.x, fwd.y, 0.0) * dist + Vec3::new(0.0, 0.0, 0.5);
-                self.net.send(
-                    ClientMsg::SpawnVehicle { model: g.model, pos: at, heading: heading + std::f32::consts::FRAC_PI_2, colors: Some(g.colors), tuning: Some(g.tuning) },
-                    true,
-                );
-                self.menu.notify("Spawned: tap F");
+                self.spawn_car(me, car.is_some(), g.model, Some(g.colors), Some(g.tuning));
             }
             A::GarageDelete(i) => {
                 let Some(g) = self.garage.get(i).cloned() else { return };
@@ -1213,6 +1217,7 @@ impl Sync {
                 crate::log!("welcome: id {your_id} on '{server_name}' (master: {master})");
                 let reconnect = self.my_id.is_some();
                 self.relink_story();
+                self.forget_shop();
                 self.my_id = Some(your_id);
                 self.spawn = Some(spawn);
                 if reconnect {
@@ -1439,6 +1444,9 @@ impl Sync {
                 }
             }
             ServerMsg::VehicleRemoved { id } => self.remove_vehicle(id),
+            ServerMsg::Spawned { id } => self.on_spawned(id),
+            ServerMsg::ModShop { id, view } => self.on_mod_shop(id, view),
+            ServerMsg::Garages { id, doors } => self.on_garages(id, doors),
             ServerMsg::Occupancy { vehicle, driver, passengers } => self.on_occupancy(vehicle, driver, passengers),
             ServerMsg::EnterGranted { vehicle, seat, jacking } => {
                 crate::log!("enter granted: vehicle {vehicle} {seat:?} jacking {jacking:?}");
@@ -1473,6 +1481,7 @@ impl Sync {
                         target: VehicleState { id: c.id, pos: c.pos, health: 1000.0, ..Default::default() },
                         target_time: now,
                         new_rotation: false,
+                        off_since: None,
                         heading: c.heading,
                         speed: c.speed,
                         driver_model: c.driver_model,
@@ -1637,6 +1646,7 @@ impl Sync {
                 target: info.state,
                 target_time: Instant::now(),
                 new_rotation: true,
+                off_since: None,
                 heading: heading_from_dir(info.state.forward.x, info.state.forward.y),
                 speed: 0.0,
                 driver_model: 7,
@@ -1675,6 +1685,7 @@ impl Sync {
             target: VehicleState { id: vid, pos: local.pos, health: 1000.0, ..Default::default() },
             target_time: Instant::now(),
             new_rotation: false,
+            off_since: None,
             heading: 0.0,
             speed: 0.0,
             driver_model: 7,
@@ -2532,7 +2543,7 @@ impl Sync {
                 }
                 // The door animation gives up on a moving car (a car someone else
                 // drives is never perfectly still here): warp straight in instead.
-                let moving = unsafe { game::velocity(vp) }.length() > 1.5;
+                let moving = unsafe { game::velocity(vp) }.length() > 1.5 || self.shop.warp == Some(vid);
                 if moving {
                     warp_into(pchar, h, seat);
                     self.enter_warped = true;
@@ -4256,8 +4267,17 @@ unsafe fn steer_remote_vehicle(v: &mut NetVehicle, h: Handle, ptr: usize) {
     let predicted = t.pos + t.vel * age;
     let cur = game::position(ptr);
     let err = predicted - cur;
-    if err.length() > 25.0 {
+    // Something's between it and there: one put down in a low garage can be on
+    // its roof.
+    let stuck = err.length() > 1.5 && v.off_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(1);
+    if err.length() <= 1.5 {
+        v.off_since = None;
+    }
+    if err.length() > 25.0 || stuck {
+        v.off_since = None;
         Cmd::new(op::SET_CAR_COORDINATES).i(h).f(predicted.x).f(predicted.y).f(predicted.z).run();
+        // (the game puts it a bit higher than asked)
+        game::nudge(ptr, predicted - game::position(ptr));
         game::set_rotation(ptr, t.right, t.forward, t.up);
         game::set_velocity(ptr, t.vel);
         v.new_rotation = false;

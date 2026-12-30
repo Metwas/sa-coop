@@ -186,6 +186,8 @@ struct Player {
     on_foot: Option<OnFootState>,
     vehicle: Option<(VehicleId, Seat)>,
     last_spawn: Instant,
+    /// cars they spawned with the mod menu
+    spawned: Vec<VehicleId>,
     /// when the current seat was granted, until the client reports being in it
     entering_since: Option<Instant>,
 }
@@ -515,6 +517,7 @@ impl Server {
                 on_foot: None,
                 vehicle: None,
                 last_spawn: Instant::now() - Duration::from_secs(5),
+                spawned: vec![],
                 entering_since: None,
             },
         );
@@ -584,6 +587,11 @@ impl Server {
                 p.pos = state.pos;
                 p.on_foot = None;
                 p.entering_since = None;
+                // Whoever's riding goes where the car goes, also when the game puts
+                // it somewhere far off (a mod shop's interior).
+                for q in self.players.values_mut().filter(|q| matches!(q.vehicle, Some((v, Seat::Passenger(_))) if v == state.id) && q.entering_since.is_none()) {
+                    q.pos = state.pos;
+                }
                 self.relay_near(pid, state.pos, &ServerMsg::Vehicles(vec![state]));
             }
             ClientMsg::CarCombat { weapon, firing, aim } => {
@@ -717,7 +725,35 @@ impl Server {
                     }
                     self.broadcast(ServerMsg::VehicleTuned { id, colors, tuning: t }, true, None);
                 }
+                if let Some(p) = self.players.get_mut(&pid) {
+                    p.spawned.push(id);
+                }
+                self.send(pid, ServerMsg::Spawned { id }, true);
                 self.log(format!("{name} spawned vehicle {model} (id {id})"));
+            }
+            ClientMsg::DiscardVehicle { id } => {
+                let theirs = self.players.get(&pid).is_some_and(|p| p.spawned.contains(&id));
+                let empty = self.vehicles.get(&id).is_some_and(|v| v.info.driver.is_none() && v.info.passengers.iter().all(|s| s.is_none()) && v.story.is_none());
+                if theirs && empty {
+                    self.remove_vehicle(id);
+                }
+            }
+            ClientMsg::ModShop(view) => {
+                let Some(v) = view else {
+                    self.broadcast(ServerMsg::ModShop { id: pid, view: None }, true, Some(pid));
+                    return;
+                };
+                let theirs = self.players.get(&pid).is_some_and(|p| p.vehicle == Some((v.vehicle, Seat::Driver)));
+                let real = [v.cam, v.look, v.door].iter().all(|p| p.x.abs() < 20_000.0 && p.y.abs() < 20_000.0 && p.z.abs() < 5_000.0);
+                if theirs && real && (1..=3).contains(&v.area) {
+                    self.broadcast(ServerMsg::ModShop { id: pid, view: Some(v) }, false, Some(pid));
+                }
+            }
+            ClientMsg::Garages(mut doors) => {
+                doors.truncate(protocol::GARAGES);
+                doors.retain(|d| (d.0 as usize) < protocol::GARAGES);
+                // (to everyone: in a mod shop you're nowhere near your own garage)
+                self.broadcast(ServerMsg::Garages { id: pid, doors }, false, Some(pid));
             }
             ClientMsg::OwnedPeds(mut peds) => {
                 let Some(p) = self.players.get(&pid) else { return };
@@ -897,6 +933,7 @@ impl Server {
     fn remove_vehicle(&mut self, id: VehicleId) {
         self.vehicles.remove(&id);
         for p in self.players.values_mut() {
+            p.spawned.retain(|v| *v != id);
             if p.vehicle.is_some_and(|(v, _)| v == id) {
                 p.vehicle = None;
                 p.entering_since = None;
@@ -1683,6 +1720,7 @@ mod tests {
             on_foot: Some(OnFootState { pos: at, ..Default::default() }),
             vehicle: None,
             last_spawn: now,
+            spawned: vec![],
             entering_since: None,
         });
         let roads = s.roads.take()?;

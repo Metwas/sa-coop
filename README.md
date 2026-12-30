@@ -128,6 +128,8 @@ crates/injector     process launcher / DLL injector
 - **Rockets, grenades, molotovs and tear gas** are sent as events and launched in every game at once.
 - **Jumps, falls, climbs, knockdowns and deaths** are sent as actions and played on the copy at the real position.
 - **Cars:** the owner's health, burst tyres and explosion show for everyone. Damage you do to someone else's car goes to its owner.
+- **Mod shops:** when someone drives into Transfender, Loco Low Co. or Wheel Arch Angels, whoever's riding along, doing the mission with them or standing near the door sees the shop too, and the parts and paint as they're picked. On foot, **Y** stops watching. Resprays are shared as well.
+- **Garage doors** open and close together for everyone.
 - **Wanted level:** when a nearby player's wanted level goes up, yours rises to match. Each game spawns its own police.
 - **Time and weather** follow the lowest-numbered player. The menu's Time and Weather options change it for everyone.
 - **Repair:** every 5 s the server sends who sits where and which cars exist. Clients fix seats and remove ghost cars.
@@ -215,6 +217,7 @@ Press **F7** in game. The menu shows in the help box at the top left; your chara
 - **Clothes (CJ):** every shop item from `shopping.dat`, grouped by body part, plus "Reset to default". Other players see the change.
 - **Weapons:** melee, pistols, shotguns, SMGs, rifles, heavy, thrown and other, plus "Remove all weapons".
 - **Vehicles:** cars, sports, bikes, vans and trucks, emergency, aircraft, boats, fun. A vehicle spawns in front of you **for everyone**, through the server. Also "Repair my vehicle" and "Flip my vehicle".
+- **How vehicles spawn** (bottom of the Vehicles page, and on the garage page): "Spawn inside it" puts you at the wheel at once instead of having it in front of you, and "Replace the last one" takes away the vehicle you spawned before, unless another player is in it. Both are remembered.
 - **Tune my vehicle** (while you're in one): a full mod shop that everyone sees, including players who join later.
   - Body parts: spoilers, hoods, vents, roofs, side skirts, exhausts, front and rear bumpers, bullbars and lights. Only the parts that fit your car are listed, using the game's `carmods.dat`. Wheel Arch Angels (Alien / X-Flow) and Loco Low Co. parts are included.
   - Nitro (2x, 5x, 10x). Fire it with the vehicle fire button.

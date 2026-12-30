@@ -173,3 +173,43 @@ fn mission_people_and_hits_on_them() {
     b.send(ClientMsg::OwnedPedHit { owner: a.id, id: 3, damage: f32::NAN });
     a.never("partners share none", |m| matches!(m, ServerMsg::StoryPeds { .. } | ServerMsg::OwnedPedHit { .. }));
 }
+
+#[test]
+fn shares_the_mod_shop_and_takes_back_spawned_cars() {
+    let s = serve(17935);
+    let (mut a, mut b) = (Client::connect(17935, "A"), Client::connect(17935, "B"));
+    a.stand(GROVE);
+    b.stand(GROVE);
+    let view = |vehicle| ShopView { vehicle, area: 1, cam: GROVE, look: GROVE, door: GROVE, mission: false };
+    a.send(ClientMsg::SpawnVehicle { model: 411, pos: GROVE, heading: 0.0, colors: None, tuning: None });
+    let ServerMsg::Spawned { id } = a.wait("spawned", |m| matches!(m, ServerMsg::Spawned { .. })) else { unreachable!() };
+    // only from whoever drives it
+    a.send(ClientMsg::ModShop(Some(view(id))));
+    b.never("not their car", |m| matches!(m, ServerMsg::ModShop { .. }));
+    a.send(ClientMsg::EnterRequest { vehicle: VehicleRef::Net(id), hijack: false, max_passengers: 1 });
+    a.wait("seat", |m| matches!(m, ServerMsg::EnterGranted { .. }));
+    a.send(ClientMsg::ModShop(Some(view(id))));
+    let (from, v) = (a.id, view(id));
+    b.wait("the shop", |m| *m == ServerMsg::ModShop { id: from, view: Some(v) });
+    // the shop is far off: whoever's riding along still hears where the car is
+    b.send(ClientMsg::EnterRequest { vehicle: VehicleRef::Net(id), hijack: false, max_passengers: 1 });
+    b.wait("their seat", |m| matches!(m, ServerMsg::EnterGranted { seat: Seat::Passenger(0), .. }));
+    b.send(ClientMsg::Passenger { vehicle: id, seat: Seat::Passenger(0), pos: GROVE });
+    let there = Vec3::new(617.5, -2.0, 1000.0);
+    a.send(ClientMsg::Driving(VehicleState { id, pos: there, ..Default::default() }));
+    b.wait("the car in the shop", |m| matches!(m, ServerMsg::Vehicles(v) if v.iter().any(|s| s.id == id && s.pos == there)));
+    b.send(ClientMsg::ExitVehicle { vehicle: id });
+    a.send(ClientMsg::ModShop(None));
+    b.wait("out again", |m| *m == ServerMsg::ModShop { id: from, view: None });
+    a.send(ClientMsg::Garages(vec![(3, true), (99, true)]));
+    b.wait("doors", |m| *m == ServerMsg::Garages { id: from, doors: vec![(3, true)] });
+    // not while it's used, nor by someone else
+    a.send(ClientMsg::DiscardVehicle { id });
+    a.never("still in it", |m| matches!(m, ServerMsg::VehicleRemoved { .. }));
+    a.send(ClientMsg::ExitVehicle { vehicle: id });
+    b.send(ClientMsg::DiscardVehicle { id });
+    a.never("not B's car", |m| matches!(m, ServerMsg::VehicleRemoved { .. }));
+    a.send(ClientMsg::DiscardVehicle { id });
+    b.wait("gone", |m| *m == ServerMsg::VehicleRemoved { id });
+    drop(s);
+}

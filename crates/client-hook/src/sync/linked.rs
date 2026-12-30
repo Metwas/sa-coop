@@ -662,6 +662,15 @@ impl Sync {
         put_player(pchar, beside(pos, heading), heading, area);
     }
 
+    pub(super) fn in_story_scene(&self) -> bool {
+        !matches!(self.linked.scene, Scene::None)
+    }
+
+    /// The story host, while we know they're on a mission.
+    pub(super) fn story_mission_host(&self) -> Option<PlayerId> {
+        self.linked.state.as_ref().filter(|(s, t)| s.mission.is_some() && t.elapsed() < Duration::from_secs(6)).and(self.linked.host)
+    }
+
     fn stop_showing(&mut self, pchar: Handle) {
         if !matches!(self.linked.scene, Scene::None) {
             self.end_scene(pchar);
@@ -710,7 +719,7 @@ fn beside(p: Vec3, heading: f32) -> Vec3 {
     p + Vec3::new(heading.cos(), heading.sin(), 0.0) * 1.3
 }
 
-fn put_player(pchar: Handle, pos: Vec3, heading: f32, area: u8) {
+pub(super) fn put_player(pchar: Handle, pos: Vec3, heading: f32, area: u8) {
     Cmd::new(op::SET_AREA_VISIBLE).i(area as i32).run();
     Cmd::new(op::SET_CHAR_AREA_VISIBLE).i(pchar).i(area as i32).run();
     Cmd::new(op::LOAD_SCENE).f(pos.x).f(pos.y).f(pos.z).run();
