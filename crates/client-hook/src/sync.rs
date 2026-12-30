@@ -67,6 +67,8 @@ struct RemotePlayer {
     state: OnFootState,
     has_state: bool,
     state_time: Instant,
+    /// when the server last sent how they move (it does while they're near)
+    heard: Instant,
     task_target: Vec3,
     task_mode: i32,
     task_time: Instant,
@@ -123,6 +125,13 @@ struct NetVehicle {
     knocked: Option<(Instant, Instant)>,
     told: Instant,
     health: f32,
+    /// when the server last sent where it is (it does while it's near)
+    heard: Instant,
+    /// traffic that can't go on: since when, and when we last said so
+    stuck: Option<Instant>,
+    held_told: Instant,
+    /// traffic: how far it is from where the server has it
+    astray: f32,
     /// wheels of ours fitted to a motorbike here
     bike_wheels: Option<u16>,
     tuning: protocol::Tuning,
@@ -534,6 +543,7 @@ impl Sync {
         self.update_wanted_and_world();
         self.update_chat();
         stage!("remote players done");
+        self.agree_on_parked_cars(my_pos, car);
         self.purge_ambient_traffic(my_pos, car);
         self.update_net_peds(my_pos);
         self.update_vehicles(my_pos, car);
@@ -686,6 +696,22 @@ impl Sync {
     }
 
     // ------------------------------------------------------- ambient traffic
+
+    /// Parked cars: the same ones for everyone. Any the game put out before we
+    /// got to it are its own choice, so they go, if nobody's by them.
+    fn agree_on_parked_cars(&mut self, my_pos: Vec3, my_car: Option<Handle>) {
+        if !self.net.connected.load(Ordering::Relaxed) {
+            return;
+        }
+        let known: Vec<Handle> = self.vehicles.values().filter_map(|v| v.handle).chain(my_car).collect();
+        for h in game::agree_on_parked_cars() {
+            let Some((_, ptr)) = veh_valid(Some(h)) else { continue };
+            let (empty, parked) = unsafe { (crate::mem::read::<usize>(ptr + game::VEH_DRIVER) == 0, crate::mem::read::<u8>(ptr + game::VEH_CREATED_BY) == 3) };
+            if empty && parked && !known.contains(&h) && unsafe { game::position(ptr) }.distance(my_pos) > 15.0 {
+                Cmd::new(op::DELETE_CAR).i(h).run();
+            }
+        }
+    }
 
     /// Traffic comes from the server only: delete the game's own randomly
     /// generated cars (and their drivers). Parked, mission and our cars stay.
@@ -1223,6 +1249,7 @@ impl Sync {
                 self.players.insert(
                     id,
                     RemotePlayer {
+                        heard: Instant::now(),
                         far_pos: None,
                         far_blip: None,
                         weapon: 0,
@@ -1270,6 +1297,7 @@ impl Sync {
             }
             ServerMsg::PlayerOnFoot { id, state } => {
                 if let Some(rp) = self.players.get_mut(&id) {
+                    rp.heard = Instant::now();
                     if state.t != 0 {
                         rp.timeline.push(state.t, now_ms(), state);
                     }
@@ -1288,6 +1316,7 @@ impl Sync {
                     }
                     let me = self.my_id;
                     if let Some(v) = self.vehicles.get_mut(&s.id) {
+                        v.heard = Instant::now();
                         if v.owner.is_some() && v.owner == me && !matches!(v.driver, Some(Occupant::Player(_))) {
                             continue; // we simulate it: ignore our own echoes / stale copies
                         }
@@ -1455,6 +1484,10 @@ impl Sync {
             knocked: None,
             told: Instant::now(),
             health: 1000.0,
+            heard: Instant::now(),
+            stuck: None,
+            held_told: Instant::now(),
+            astray: 0.0,
             bike_wheels: None,
                 waypoints: vec![],
                 tuning: Default::default(),
@@ -1615,6 +1648,10 @@ impl Sync {
             knocked: None,
             told: Instant::now(),
             health: 1000.0,
+            heard: Instant::now(),
+            stuck: None,
+            held_told: Instant::now(),
+            astray: 0.0,
             bike_wheels: None,
                 waypoints: vec![],
                 tuning: info.tuning.clone(),
@@ -1649,6 +1686,10 @@ impl Sync {
             knocked: None,
             told: Instant::now(),
             health: 1000.0,
+            heard: Instant::now(),
+            stuck: None,
+            held_told: Instant::now(),
+            astray: 0.0,
             bike_wheels: None,
                 waypoints: vec![],
                 tuning: Default::default(),
@@ -2794,6 +2835,16 @@ impl Sync {
                 None if rp.has_state => rp.state.pos,
                 None => continue,
             };
+            // Out of the server's range: what we have is where we last saw them.
+            // Where they really are comes once a second, for the map.
+            let heard = seat_vehicle.and(rp.seat).and_then(|(vid, _)| vehicles.get(&vid)).map_or(rp.heard, |v| v.heard.max(rp.heard));
+            if moved_on(anchor, rp.far_pos, heard) {
+                if rp.ped.is_some() {
+                    crate::log!("{} is far away now", rp.name);
+                    destroy_remote_ped(rp);
+                }
+                continue;
+            }
             let dist = my_pos.distance(anchor);
 
             // Stream in / out.
@@ -2921,7 +2972,8 @@ impl Sync {
         self.tune_time = Instant::now();
         // traffic keeping to its lane: cars like that don't knock each other about
         let calm: Vec<usize> = self.vehicles.values().filter(|v| v.traffic && v.knocked.is_none()).filter_map(|v| veh_valid(v.handle).map(|x| x.1)).collect();
-        let wrecks: Vec<Vec3> = self.vehicles.values().filter(|v| v.knocked.is_some()).filter_map(|v| veh_valid(v.handle).map(|x| unsafe { game::position(x.1) })).collect();
+        let things = self.things_on_the_road(my_pos, my_car.is_some());
+        let online = self.net.connected.load(Ordering::Relaxed);
         let mut remove = vec![];
         let ids: Vec<VehicleId> = self.vehicles.keys().copied().collect();
         for id in ids {
@@ -2938,6 +2990,25 @@ impl Sync {
                 remove.push(id);
                 continue;
             }
+            // Out of the server's range, a car is only where we last saw it: don't
+            // show it there. (The server repeats cars that stand every 2 seconds.)
+            let gone = !v.traffic
+                && !mine
+                && online
+                && match v.driver {
+                    Some(Occupant::Player(p)) => self.players.get(&p).is_some_and(|rp| moved_on(pos, rp.far_pos, v.heard)),
+                    _ => v.owner != my_id && v.heard.elapsed() > Duration::from_secs(8),
+                };
+            if gone {
+                if let Some((_, ptr)) = veh_valid(v.handle) {
+                    // a mission's own car is the mission's to remove
+                    let missions = unsafe { crate::mem::read::<u8>(ptr + game::VEH_CREATED_BY) } == 2 && !v.spawned_by_us;
+                    if !missions && (v.spawned_by_us || matches!(v.driver, Some(Occupant::Player(_)))) {
+                        destroy_vehicle_local(v, &mut self.players);
+                    }
+                }
+                continue;
+            }
             match veh_valid(v.handle) {
                 None => {
                     // Never spawn traffic into a spot another car occupies (instant pile-up).
@@ -2947,7 +3018,7 @@ impl Sync {
                             && game::request_model(v.model) & game::request_model(v.driver_model));
                     if dist < SPAWN_RADIUS && ready && (!v.traffic || spot_clear(pos, 5.5)) {
                         let heading = if v.traffic { v.heading } else { heading_from_dir(v.target.forward.x, v.target.forward.y) };
-                        v.handle = spawn_vehicle(v.model, v.colors, pos, heading);
+                        v.handle = spawn_vehicle(id, v.model, v.colors, pos, heading);
                         v.spawned_by_us = v.handle.is_some();
                         if v.traffic {
                             if let Some(h) = v.handle {
@@ -2993,14 +3064,24 @@ impl Sync {
                     }
                     unsafe {
                         if v.traffic {
-                            // pull up behind a crash
-                            let wait = v.knocked.is_none() && wreck_ahead(ptr, &wrecks);
-                            if (traffic_hit(v, ptr, &calm) || wait) && v.told.elapsed() > Duration::from_secs(1) {
+                            if traffic_hit(v, ptr, &calm) && v.told.elapsed() > Duration::from_secs(1) {
                                 v.told = Instant::now();
                                 self.net.send(ClientMsg::VehicleDamage { vehicle: id, damage: 0.0 }, true);
                             }
+                            let limit = room_ahead(v, ptr, &things);
                             if v.knocked.is_none() {
-                                steer_traffic(v, h, ptr, my_pos, dt, wait);
+                                steer_traffic(v, h, ptr, my_pos, dt, limit);
+                            }
+                            // It can't go on: the server's car waits for it too, and
+                            // what's behind it learns where it really is.
+                            if v.knocked.is_some() || limit < 1.0 || v.astray > 5.0 {
+                                v.stuck.get_or_insert_with(Instant::now);
+                                if v.held_told.elapsed() > Duration::from_millis(500) && local_dist < 140.0 {
+                                    v.held_told = Instant::now();
+                                    self.net.send(ClientMsg::TrafficHeld { vehicle: id, pos: game::position(ptr) }, false);
+                                }
+                            } else {
+                                v.stuck = None;
                             }
                         } else if player_driver {
                             steer_remote_vehicle(v, h, ptr);
@@ -3023,6 +3104,26 @@ impl Sync {
         for id in remove {
             self.remove_vehicle(id);
         }
+    }
+
+    /// Everything a traffic car might run into here.
+    fn things_on_the_road(&self, my_pos: Vec3, in_car: bool) -> Vec<Thing> {
+        let on_course: Vec<usize> =
+            self.vehicles.values().filter(|v| v.traffic && v.knocked.is_none() && v.stuck.is_none()).filter_map(|v| veh_valid(v.handle).map(|x| x.1)).collect();
+        let mut out = vec![];
+        if let Some(pool) = unsafe { game::Pool::vehicles() } {
+            out.extend(unsafe { pool.iter() }.map(|p| unsafe {
+                Thing { ptr: p, pos: game::position(p), vel: game::velocity(p), facing: game::forward(p), on_course: on_course.contains(&p) }
+            }));
+        }
+        let on_foot = |ptr: usize, pos: Vec3| Thing { ptr, pos, vel: Vec3::ZERO, facing: Vec3::ZERO, on_course: false };
+        if !in_car {
+            out.push(on_foot(0, my_pos));
+        }
+        for (_, p) in self.players.values().filter(|rp| rp.seat.is_none()).filter_map(|rp| ped_valid(rp.ped)) {
+            out.push(on_foot(p, unsafe { game::position(p) }));
+        }
+        out
     }
 
     fn remove_vehicle(&mut self, id: VehicleId) {
@@ -3110,8 +3211,9 @@ fn save_garage(list: &[protocol::SavedVehicle]) {
 static SKINS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
 /// internal name -> special character slot it's loaded in
 static SPECIAL_SLOTS: std::sync::Mutex<Vec<(String, u8)>> = std::sync::Mutex::new(Vec::new());
-/// Special slots we use (the high ones; story missions mostly use the low ones).
-const OUR_SLOTS: [u8; 5] = [10, 9, 8, 7, 6];
+/// Special slots we use. The game's missions use 1 to 5, and 10 for Big Smoke:
+/// in that one, someone's skin turned into him.
+const OUR_SLOTS: [u8; 4] = [9, 8, 7, 6];
 
 /// Model id for a custom skin, loading it into a special-character slot.
 fn custom_model(name: &str) -> Option<u16> {
@@ -3136,11 +3238,19 @@ fn custom_model(name: &str) -> Option<u16> {
         }
     };
     let model = 290 + slot as u16 - 1;
-    if fresh || !Cmd::new(op::HAS_SPECIAL_CHARACTER_LOADED).i(slot as i32).run().cond {
+    // (another mod's script can still have put someone else in it)
+    let theirs = game::special_key(model) != game::name_key(&internal);
+    if fresh || theirs || !Cmd::new(op::HAS_SPECIAL_CHARACTER_LOADED).i(slot as i32).run().cond {
+        if theirs && !fresh {
+            crate::log!("custom skin '{name}': slot {slot} had someone else in it");
+        }
         Cmd::new(op::LOAD_SPECIAL_CHARACTER).i(slot as i32).s(&internal).run();
-        Cmd::new(op::LOAD_ALL_MODELS_NOW).run();
+        // (a skin the game has no file for leaves the slot as it was)
+        if game::special_key(model) == game::name_key(&internal) {
+            Cmd::new(op::LOAD_ALL_MODELS_NOW).run();
+        }
     }
-    if !Cmd::new(op::HAS_SPECIAL_CHARACTER_LOADED).i(slot as i32).run().cond {
+    if game::special_key(model) != game::name_key(&internal) || !Cmd::new(op::HAS_SPECIAL_CHARACTER_LOADED).i(slot as i32).run().cond {
         crate::log!("custom skin '{name}' ({internal}) failed to load into slot {slot}");
         slots.retain(|(n, _)| *n != internal);
         return None;
@@ -3596,6 +3706,13 @@ fn melee_anim(weapon: u8, combo: u8) -> (&'static str, &'static str) {
 
 const PLAYER_BLIP_COLOUR: i32 = 6; // cyan
 
+/// Have they left where we last saw them, `seen`? True when the server has sent
+/// nothing of them for a bit (they're out of range) and its map position is
+/// somewhere else.
+fn moved_on(seen: Vec3, far_pos: Option<Vec3>, heard: Instant) -> bool {
+    heard.elapsed() > Duration::from_millis(1500) && far_pos.is_some_and(|p| (p - seen).length_2d() > 80.0)
+}
+
 fn remove_far_blip(rp: &mut RemotePlayer) {
     if let Some((b, _, _)) = rp.far_blip.take() {
         Cmd::new(op::REMOVE_BLIP).i(b).run();
@@ -3705,12 +3822,12 @@ fn steer_remote_ped(rp: &mut RemotePlayer, ped: Handle, pp: usize) {
     }
 }
 
-fn spawn_vehicle(model: u16, colors: [u8; 2], pos: Vec3, heading: f32) -> Option<Handle> {
+fn spawn_vehicle(id: VehicleId, model: u16, colors: [u8; 2], pos: Vec3, heading: f32) -> Option<Handle> {
     if !(400..=611).contains(&model) {
         return None;
     }
     game::load_model(model);
-    let h = Cmd::new(op::CREATE_CAR).i(model as i32).f(pos.x).f(pos.y).f(pos.z).out(0).run().handle(0);
+    let h = game::with_same_luck(id, || Cmd::new(op::CREATE_CAR).i(model as i32).f(pos.x).f(pos.y).f(pos.z).out(0).run().handle(0));
     veh_valid(Some(h))?;
     Cmd::new(op::SET_CAR_HEADING).i(h).f(deg(heading)).run();
     Cmd::new(op::SET_CAR_COLOURS).i(h).i(colors[0] as i32).i(colors[1] as i32).run();
@@ -3756,8 +3873,13 @@ fn vehicle_within(p: Vec3, r: f32) -> bool {
 
 /// No vehicle within `r` metres of `p` in our world.
 fn spot_clear(p: Vec3, r: f32) -> bool {
+    spot_clear_but(p, r, 0)
+}
+
+/// ... not counting the car `me`.
+fn spot_clear_but(p: Vec3, r: f32, me: usize) -> bool {
     let Some(pool) = (unsafe { game::Pool::vehicles() }) else { return true };
-    let clear = unsafe { pool.iter().all(|v| game::position(v).distance(p) > r) };
+    let clear = unsafe { pool.iter().all(|v| v == me || game::position(v).distance(p) > r) };
     clear
 }
 
@@ -3924,13 +4046,45 @@ fn walk_path(path: &[Vec3], mut dist: f32) -> Vec3 {
     *path.last().unwrap()
 }
 
-unsafe fn wreck_ahead(ptr: usize, wrecks: &[Vec3]) -> bool {
-    let (p, f, speed) = (game::position(ptr), game::forward(ptr), game::velocity(ptr).length_2d());
-    wrecks.iter().any(|w| {
-        let d = *w - p;
-        let (along, aside) = (d.x * f.x + d.y * f.y, d.x * f.y - d.y * f.x);
-        (1.0..8.0 + speed * speed / 20.0).contains(&along) && aside.abs() < 2.4 && d.z.abs() < 3.0
-    })
+/// Something a traffic car might run into.
+struct Thing {
+    ptr: usize,
+    pos: Vec3,
+    vel: Vec3,
+    /// zero for someone on foot
+    facing: Vec3,
+    /// traffic that's where the server has it
+    on_course: bool,
+}
+
+/// The most speed that lets this traffic car stop behind whatever is really in
+/// front of it here. The server knows its own cars and the players', not the
+/// game's parked ones or where a crash has thrown them.
+unsafe fn room_ahead(v: &NetVehicle, ptr: usize, things: &[Thing]) -> f32 {
+    let cur = game::position(ptr);
+    let f = game::forward(ptr);
+    let f = Vec3::new(f.x, f.y, 0.0).normalized();
+    let mut route = vec![v.target.pos];
+    route.extend(v.waypoints.iter().copied());
+    // from its bumper to its lane a little way on, then along that
+    let at = walk_path(&route, 0.0).distance(cur).min(4.0);
+    let mut path = vec![cur, cur + f * 2.5];
+    path.extend([8.0, 12.0, 17.0, 23.0].iter().map(|d| walk_path(&route, d - at)).filter(|p| {
+        let d = *p - cur;
+        d.x * f.x + d.y * f.y > 3.0
+    }));
+    let mut limit = f32::MAX;
+    for t in things.iter().filter(|t| t.ptr != ptr && t.pos.distance(cur) < 28.0) {
+        let Some((along, dir)) = protocol::road::in_the_way(&path, t.pos, t.facing) else { continue };
+        let speed = t.vel.x * dir.x + t.vel.y * dir.y;
+        if !t.on_course {
+            limit = limit.min(protocol::road::speed_behind(along, speed));
+        } else if t.facing.x * dir.x + t.facing.y * dir.y > 0.5 {
+            // the server keeps these apart; this is for when we've lagged behind
+            limit = limit.min(protocol::road::speed_behind(along + 2.5, speed).max(1.0));
+        }
+    }
+    limit
 }
 
 /// A traffic car that something has run into is left to the game's physics for
@@ -3978,7 +4132,7 @@ unsafe fn traffic_hit(v: &mut NetVehicle, ptr: usize, calm: &[usize]) -> bool {
     hit
 }
 
-unsafe fn steer_traffic(v: &mut NetVehicle, h: Handle, ptr: usize, my_pos: Vec3, dt: f32, wait: bool) {
+unsafe fn steer_traffic(v: &mut NetVehicle, h: Handle, ptr: usize, my_pos: Vec3, dt: f32, limit: f32) {
     let age = v.target_time.elapsed().as_secs_f32().min(1.0);
     let (dx, dy) = dir_from_heading(v.heading);
     let dir = Vec3::new(dx, dy, 0.0);
@@ -3990,6 +4144,15 @@ unsafe fn steer_traffic(v: &mut NetVehicle, h: Handle, ptr: usize, my_pos: Vec3,
     let (_, _, up) = game::rotation(ptr);
     if up.z < 0.3 {
         let p = game::position(ptr);
+        if !spot_clear_but(p, 5.0, ptr) {
+            // not on top of the others: it lies there, and doesn't burn out
+            let health: f32 = crate::mem::read(ptr + game::VEH_HEALTH);
+            if health > 0.0 && health < 400.0 && v.health >= 300.0 {
+                crate::mem::write(ptr + game::VEH_HEALTH, 400.0f32);
+            }
+            v.astray = v.astray.max(6.0);
+            return;
+        }
         Cmd::new(op::SET_CAR_COORDINATES).i(h).f(p.x).f(p.y).f(p.z + 1.0).run();
         Cmd::new(op::SET_CAR_HEADING).i(h).f(deg(v.heading)).run();
         return;
@@ -4003,7 +4166,11 @@ unsafe fn steer_traffic(v: &mut NetVehicle, h: Handle, ptr: usize, my_pos: Vec3,
     let goal_err = (goal - cur).length_2d();
     // Knocked well off its road (crash, shoved, physics glitch): put it back
     // on the road rather than dragging it sideways through everything.
-    if (goal_err > 30.0 || (goal_err > 12.0 && unseen)) && spot_clear(goal, 5.5) {
+    // The same if it's been wedged somewhere for a while.
+    v.astray = goal_err;
+    let wedged = goal_err > 1.5 && v.stuck.is_some_and(|t| t.elapsed() > Duration::from_secs(12)) && goal.distance(my_pos) > 8.0;
+    if (goal_err > 30.0 || (goal_err > 12.0 && unseen) || wedged) && spot_clear_but(goal, 5.5, ptr) {
+        v.stuck = None;
         let d = Vec3::new(look.x - goal.x, look.y - goal.y, 0.0);
         let d = if d.length_2d() > 0.5 { d.normalized() } else { dir };
         Cmd::new(op::SET_CAR_COORDINATES).i(h).f(goal.x).f(goal.y).f(goal.z).run();
@@ -4030,6 +4197,8 @@ unsafe fn steer_traffic(v: &mut NetVehicle, h: Handle, ptr: usize, my_pos: Vec3,
     let angle = (cf2.x * fwd2.x + cf2.y * fwd2.y).clamp(-1.0, 1.0).acos();
     let most = (0.7 + game::velocity(ptr).length_2d() * 0.25) * dt;
     let turn = if angle * turn > most { most / angle } else { turn };
+    // waiting for what's in front: it doesn't turn on the spot
+    let turn = if limit < 0.5 && game::velocity(ptr).length_2d() < 0.5 { 0.0 } else { turn };
     let mut toward = fwd2 - cf2;
     if angle > 2.8 {
         toward = Vec3::new(-cf2.y, cf2.x, 0.0) * 2.0; // dead opposite: pick a side
@@ -4047,8 +4216,9 @@ unsafe fn steer_traffic(v: &mut NetVehicle, h: Handle, ptr: usize, my_pos: Vec3,
     let off = Vec3::new(goal.x - cur.x, goal.y - cur.y, 0.0);
     let along = off.x * blend.x + off.y * blend.y;
     let mut speed = (v.speed + (along * 1.5).clamp(-8.0, 8.0)).max(0.0);
-    if wait {
-        speed = speed.min((game::velocity(ptr).length_2d() - 14.0 * dt).max(0.0));
+    if speed > limit {
+        // brake for it, as hard as a car can
+        speed = speed.min(limit.max(game::velocity(ptr).length_2d() - 14.0 * dt));
     }
     if v.speed < 0.3 && speed < 0.5 {
         speed = 0.0; // stopped, near enough

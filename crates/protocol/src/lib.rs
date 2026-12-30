@@ -6,13 +6,14 @@
 //! state (positions, traffic) is sent unreliable and simply superseded.
 
 pub mod interp;
+pub mod road;
 pub mod story;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ops::{Add, Mul, RangeInclusive, Sub};
 use std::time::{Duration, Instant};
 
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 pub const DEFAULT_PORT: u16 = 7777;
 /// LAN discovery broadcasts a `Discover` to every port in this range.
 pub const DISCOVERY_PORTS: RangeInclusive<u16> = 7777..=7786;
@@ -412,6 +413,9 @@ pub enum ClientMsg {
     Hit { target: PlayerId, damage: f32, weapon: u8 },
     /// We damaged a car someone else simulates (its owner applies it).
     VehicleDamage { vehicle: VehicleId, damage: f32 },
+    /// This traffic car can't go on here (something's in its way, or it's been
+    /// knocked about), and is at `pos`.
+    TrafficHeld { vehicle: VehicleId, pos: Vec3 },
     /// We threw/fired a projectile (rocket, grenade, molotov, tear gas).
     Projectile { weapon: u8, pos: Vec3, dir: Vec3 },
     Wanted(u8),

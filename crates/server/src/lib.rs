@@ -38,6 +38,8 @@ const PED_STREAM: f32 = 170.0;
 const PED_DESPAWN: f32 = 160.0;
 const PED_SPAWN_MIN: f32 = 45.0;
 const PED_SPAWN_MAX: f32 = 120.0;
+/// How long a player's word on where a knocked-about car is counts.
+const SEEN_FOR: Duration = Duration::from_millis(1500);
 /// A seat granted this recently is still being entered (walking to the door,
 /// jack animation): on-foot updates must not free it.
 const ENTER_GRACE: Duration = Duration::from_secs(12);
@@ -196,6 +198,8 @@ struct Ped {
 struct Vehicle {
     info: VehicleInfo,
     traffic: Option<traffic::Agent>,
+    /// where a player's game has it, if that's off its route
+    seen: Option<(Vec3, Instant)>,
     last_update: Instant,
     /// player whose game simulates this car while nobody drives it
     owner: Option<PlayerId>,
@@ -609,6 +613,14 @@ impl Server {
                     self.send(owner, ServerMsg::VehicleDamage { vehicle, damage }, true);
                 }
             }
+            ClientMsg::TrafficHeld { vehicle, pos } => {
+                let near = self.players.get(&pid).is_some_and(|p| p.pos.distance(pos) < 150.0);
+                let Some(v) = self.vehicles.get_mut(&vehicle).filter(|v| near && v.info.state.pos.distance(pos) < 60.0) else { return };
+                if let Some(a) = v.traffic.as_mut() {
+                    a.held = 1.2;
+                    v.seen = Some((pos, Instant::now()));
+                }
+            }
             ClientMsg::Projectile { weapon, pos, dir } => {
                 if matches!(weapon, 16 | 17 | 18 | 35 | 36) {
                     self.relay_near(pid, pos, &ServerMsg::PlayerProjectile { id: pid, weapon, pos, dir });
@@ -1004,7 +1016,7 @@ impl Server {
                 ..Default::default()
             },
         };
-        self.vehicles.insert(id, Vehicle { info: info.clone(), traffic: None, last_update: Instant::now(), owner: None, story: None });
+        self.vehicles.insert(id, Vehicle { info: info.clone(), traffic: None, last_update: Instant::now(), owner: None, story: None, seen: None });
         self.broadcast(ServerMsg::VehicleSpawned(info), true, except);
         id
     }
@@ -1203,12 +1215,14 @@ impl Server {
     fn step_traffic_with(&mut self, roads: &RoadGraph, dt: f32) {
         let player_pos: Vec<Vec3> = self.players.values().map(|p| p.pos).collect();
 
-        // Snapshot of obstacles: every vehicle and on-foot player.
-        let obstacles: Vec<(VehicleId, Vec3)> = self
+        // What can be in the way: every vehicle and on-foot player, and how it moves.
+        let obstacles: Vec<(VehicleId, Vec3, Vec3, Vec3)> = self
             .vehicles
             .iter()
-            .map(|(id, v)| (*id, v.traffic.as_ref().map(|a| traffic::pose(roads, a).0).unwrap_or(v.info.state.pos)))
-            .chain(self.players.values().filter_map(|p| p.on_foot.map(|s| (0, s.pos))))
+            .map(|(id, v)| (*id, v.traffic.as_ref().map(|a| traffic::pose(roads, a).0).unwrap_or(v.info.state.pos), v.info.state.vel, v.info.state.forward))
+            .chain(self.players.values().filter_map(|p| p.on_foot.map(|s| (0, s.pos, Vec3::ZERO, Vec3::ZERO))))
+            // a car that's been knocked about is where the players see it, too
+            .chain(self.vehicles.iter().filter_map(|(id, v)| v.seen.filter(|(_, t)| t.elapsed() < SEEN_FOR).map(|(p, _)| (*id, p, Vec3::ZERO, v.info.state.forward))))
             .collect();
 
         // Traffic stops for a player climbing in (as passenger, or before a jack).
@@ -1225,8 +1239,7 @@ impl Server {
             .iter()
             .filter_map(|(id, v)| match v.traffic.as_ref() {
                 Some(a) => {
-                    let look = (8.0 + a.speed * 1.6).min(32.0);
-                    Some((*id, traffic::pose(roads, a).0, a.speed, traffic::lookahead(roads, a, look)))
+                    Some((*id, traffic::pose(roads, a).0, a.speed, traffic::lookahead(roads, a, 30.0)))
                 }
                 None if v.has_players() => {
                     let s = v.info.state;
@@ -1245,37 +1258,52 @@ impl Server {
                 removed.push(*id);
                 continue;
             }
-            let dir = traffic::direction(roads, agent);
-            let mut blocked = being_entered.contains(id) || obstacles.iter().any(|(oid, op)| oid != id && traffic::is_ahead(pos, dir, *op, 9.0 + agent.speed * 0.6));
-            // Give way: another car's route crosses ours and it gets to the
-            // crossing first (ties: lower id goes first).
-            if !blocked {
-                if let Some((_, _, my_speed, mine)) = routes.iter().find(|r| r.0 == *id) {
-                    blocked = routes.iter().any(|(oid, opos, ospeed, other)| {
-                        if oid == id || opos.distance(pos) > 45.0 {
-                            return false;
-                        }
-                        // where the routes cross or merge into the same lane
-                        let Some((d_me, d_them)) = traffic::conflict(mine, other) else { return false };
-                        // Both right at it: the closer one goes (consistent on both sides,
-                        // so they never wait for each other).
-                        if d_them < 4.0 && d_me < 4.0 {
-                            return d_them < d_me || (d_them == d_me && oid < id);
-                        }
-                        // A stopped or slow car sitting in the conflict spot blocks it.
-                        if d_them < 4.0 && *ospeed < 1.5 {
-                            return true;
-                        }
-                        // Otherwise only when we'd both be there at about the same
-                        // time; whoever gets there first goes.
-                        let t_me = d_me / my_speed.max(2.0);
-                        let t_them = d_them / ospeed.max(2.0);
-                        let close = (t_me - t_them).abs() < 2.0;
-                        close && (t_them < t_me || (t_them == t_me && oid < id))
-                    });
+            // Stuck for good: gone once nobody's near enough to see it go.
+            if !occupied && agent.waited > 20.0 && player_pos.iter().all(|p| p.distance(pos) > if agent.waited > 60.0 { 30.0 } else { 70.0 }) {
+                removed.push(*id);
+                continue;
+            }
+            let path = traffic::lookahead(roads, agent, 30.0);
+            let behind = |path: &[Vec3]| {
+                obstacles
+                    .iter()
+                    .filter(|(oid, op, ..)| oid != id && op.distance(pos) < 34.0)
+                    .filter_map(|(_, op, vel, facing)| road::in_the_way(path, *op, *facing).map(|(along, dir)| road::speed_behind(along, vel.x * dir.x + vel.y * dir.y)))
+                    .fold(f32::MAX, f32::min)
+            };
+            let mut limit = if being_entered.contains(id) { 0.0 } else { behind(&path) };
+            // Can't get through (someone's standing there, a crash): turn round.
+            if limit < 0.5 && agent.waited > 9.0 && !occupied && !being_entered.contains(id) && v.seen.is_none_or(|(p, t)| t.elapsed() > SEEN_FOR || p.distance(pos) < 4.0) {
+                let mut back = agent.clone();
+                if traffic::turn_round(roads, &mut back, &mut self.rng) && behind(&traffic::lookahead(roads, &back, 14.0)) > 5.0 {
+                    let there = traffic::pose(roads, &back).0;
+                    if obstacles.iter().all(|(oid, op, ..)| oid == id || op.distance(there) > 7.0) {
+                        *agent = back;
+                        limit = 0.0;
+                    }
                 }
             }
-            traffic::step(roads, agent, dt, blocked, &mut self.rng);
+            // Give way: another car's route crosses ours and it gets to the
+            // crossing first (ties: lower id goes first). Not for ever: cars that
+            // all wait for each other go one by one.
+            if limit > 0.5 {
+                if let Some((_, _, my_speed, mine)) = routes.iter().find(|r| r.0 == *id) {
+                    let patience = 3.0 + (*id % 5) as f32;
+                    limit = routes
+                        .iter()
+                        .filter(|(oid, opos, ..)| oid != id && opos.distance(pos) < 45.0)
+                        .filter_map(|(oid, _, ospeed, other)| {
+                            // where the routes cross or merge into the same lane
+                            let (d_me, d_them) = traffic::conflict(mine, other)?;
+                            if agent.waited > patience && *ospeed < 0.3 && d_them > 3.0 {
+                                return None;
+                            }
+                            traffic::give_way(d_me, *my_speed, d_them, *ospeed, oid < id)
+                        })
+                        .fold(limit, f32::min);
+                }
+            }
+            traffic::step(roads, agent, dt, limit, &mut self.rng);
             let (npos, nheading) = traffic::pose(roads, agent);
             let (fx, fy) = dir_from_heading(nheading);
             let s = &mut v.info.state;
@@ -1339,7 +1367,7 @@ impl Server {
                         ..Default::default()
                     },
                 };
-                self.vehicles.insert(id, Vehicle { info, traffic: Some(agent), last_update: Instant::now(), owner: None, story: None });
+                self.vehicles.insert(id, Vehicle { info, traffic: Some(agent), last_update: Instant::now(), owner: None, story: None, seen: None });
                 budget -= 1;
             }
         }
@@ -1600,4 +1628,127 @@ pub fn query_server(addr: &str, wait: Duration) -> Option<(SocketAddr, ServerInf
 
 fn panic_text(e: &Box<dyn std::any::Any + Send>) -> String {
     e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::SeedableRng;
+
+    /// Do two cars (4.8 x 2 m) or a car and a point overlap?
+    fn touching(a: &VehicleState, b: &VehicleState, half_b: (f32, f32)) -> bool {
+        let half_a = (2.4, 1.0);
+        let d = b.pos - a.pos;
+        if d.z.abs() > 3.0 {
+            return false;
+        }
+        let dot = |u: Vec3, v: Vec3| u.x * v.x + u.y * v.y;
+        [a.forward, a.right, b.forward, b.right].iter().all(|ax| {
+            let ra = half_a.0 * dot(a.forward, *ax).abs() + half_a.1 * dot(a.right, *ax).abs();
+            let rb = half_b.0 * dot(b.forward, *ax).abs() + half_b.1 * dot(b.right, *ax).abs();
+            dot(d, *ax).abs() < ra + rb
+        })
+    }
+
+    #[derive(Debug, Default)]
+    struct Seen {
+        /// different pairs of cars that drove into each other
+        crashes: usize,
+        /// cars that drove into the player
+        run_over: usize,
+        /// longest a car has stood still, seconds
+        longest_stop: f32,
+        /// share of the time cars were standing
+        standing: f32,
+        /// how many cars there were, on average
+        cars: f32,
+    }
+
+    /// `minutes` of traffic round a player standing at `at`.
+    fn watch(at: Vec3, minutes: f32, seed: u64) -> Option<Seen> {
+        let game_dir = GameInstall::guess()?;
+        let cfg = ServerConfig { port: 0, master: false, peds_per_player: 0, game_dir: Some(game_dir), share_mods: false, ..Default::default() };
+        let mut s = Server::new(cfg, Default::default()).unwrap();
+        s.rng = StdRng::seed_from_u64(seed);
+        let addr: SocketAddr = s.sock.local_addr().map(|a| ([127, 0, 0, 1], a.port()).into()).unwrap();
+        let now = Instant::now();
+        s.players.insert(1, Player {
+            addr,
+            chan: Channel::new(),
+            name: "Me".into(),
+            appearance: Default::default(),
+            last_seen: now,
+            pos: at,
+            health: 100.0,
+            on_foot: Some(OnFootState { pos: at, ..Default::default() }),
+            vehicle: None,
+            last_spawn: now,
+            entering_since: None,
+        });
+        let roads = s.roads.take()?;
+        let me = VehicleState { pos: at, forward: Vec3::new(0.0, 1.0, 0.0), right: Vec3::new(1.0, 0.0, 0.0), ..Default::default() };
+        let (mut out, mut pairs, mut hit) = (Seen::default(), std::collections::HashSet::new(), std::collections::HashSet::new());
+        let mut still: HashMap<VehicleId, f32> = HashMap::new();
+        let (dt, steps) = (0.05, (minutes * 60.0 / 0.05) as usize);
+        let (mut stood, mut total) = (0usize, 0usize);
+        for _ in 0..steps {
+            s.step_traffic_with(&roads, dt);
+            let cars: Vec<(VehicleId, VehicleState, f32)> = s.vehicles.iter().filter_map(|(id, v)| Some((*id, v.info.state, v.traffic.as_ref()?.speed))).collect();
+            for (i, (id, a, speed)) in cars.iter().enumerate() {
+                let t = still.entry(*id).or_default();
+                *t = if *speed < 0.3 { *t + dt } else { 0.0 };
+                out.longest_stop = out.longest_stop.max(*t);
+                stood += (*speed < 0.3) as usize;
+                total += 1;
+                if touching(a, &me, (0.4, 0.4)) {
+                    hit.insert(*id);
+                }
+                for (id2, b, _) in &cars[i + 1..] {
+                    if touching(a, b, (2.4, 1.0)) {
+                        if pairs.insert((*id.min(id2), *id.max(id2))) && std::env::var("SHOW").is_ok() {
+                            let cos = a.forward.x * b.forward.x + a.forward.y * b.forward.y;
+                            println!("  crash {id}/{id2} at ({:.0}, {:.0}) cos {cos:.2} speeds {:.1} {:.1} apart {:.1}", a.pos.x, a.pos.y, a.vel.length(), b.vel.length(), a.pos.distance(b.pos));
+                        }
+                    }
+                }
+            }
+        }
+        (out.crashes, out.run_over) = (pairs.len(), hit.len());
+        (out.standing, out.cars) = (stood as f32 / total.max(1) as f32, total as f32 / steps as f32);
+        Some(out)
+    }
+
+    /// Places to stand: in the lane of roads round Grove Street, and off them.
+    fn spots() -> Option<Vec<(&'static str, Vec3)>> {
+        let g = GameInstall::new(GameInstall::guess()?).road_graph().ok()?;
+        let mut rng = StdRng::seed_from_u64(3);
+        let near = |x: f32, y: f32, r: &mut StdRng| traffic::spawn(&g, r, Vec3::new(x, y, 13.0), &[], 0.0, 25.0, &[7]).map(|a| traffic::pose(&g, &a).0);
+        Some(vec![
+            ("off the road", Vec3::new(2495.0, -1640.0, 14.0)),
+            ("Grove Street", near(2490.0, -1668.0, &mut rng)?),
+            ("its entrance", near(2410.0, -1660.0, &mut rng)?),
+            ("a junction", near(2340.0, -1660.0, &mut rng)?),
+        ])
+    }
+
+    #[test]
+    fn traffic_stops_for_what_is_in_the_road() {
+        let Some(spots) = spots() else { return };
+        let all: Vec<_> = std::thread::scope(|sc| {
+            let runs: Vec<_> = spots.iter().flat_map(|&(name, at)| (11..14).map(move |seed| (name, at, seed))).map(|(name, at, seed)| sc.spawn(move || (name, at, watch(at, 6.0, seed)))).collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        let (mut crashes, mut run_over) = (0, 0);
+        for (name, at, seen) in &all {
+            let Some(seen) = seen else { return };
+            println!("{name} {at:?}: {seen:?}");
+            assert!(seen.cars > 5.0, "hardly any traffic {name}");
+            crashes += seen.crashes;
+            run_over += seen.run_over;
+        }
+        // (over 100 crashes, and the player run over, before cars gave way; it
+        // isn't the same every time, hence the slack)
+        assert!(crashes <= 15, "{crashes} crashes");
+        assert_eq!(run_over, 0, "drove into the player");
+    }
 }

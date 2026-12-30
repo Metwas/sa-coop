@@ -786,6 +786,13 @@ pub fn special_key(model: u16) -> u32 {
     unsafe { read(read::<usize>(MODEL_INFOS + model as usize * 4) + 4) }
 }
 
+/// The game's key for a name.
+pub fn name_key(name: &str) -> u32 {
+    let Ok(name) = std::ffi::CString::new(name) else { return 0 };
+    let key_of: extern "C" fn(*const u8) -> u32 = unsafe { std::mem::transmute(FN_UPPERCASE_KEY) };
+    key_of(name.as_ptr() as *const u8)
+}
+
 /// Is anyone wearing this model?
 pub fn model_in_use(model: u16) -> bool {
     let info: usize = unsafe { read(MODEL_INFOS + model as usize * 4) };
@@ -824,4 +831,53 @@ pub fn load_model(model: u16) {
 
 pub fn player_char() -> Handle {
     Cmd::new(op::GET_PLAYER_CHAR).i(0).out(0).run().handle(0)
+}
+
+/// CTheCarGenerators' places for parked cars, 0x20 bytes each: +0 model (i16;
+/// below zero: any, and then which it picked last), +2 its two colours, +4 where
+/// (three i16, eighths of a metre), +0x18 the car there now (i16), +0x1C the map
+/// file it's from (0: a script's, and then it goes into saves), +0x1D in use.
+const PARKING: usize = 0x00C2_7AD0;
+const PARKING_PLACES: usize = 500;
+/// The game's loop over them (`mov eax, PARKING + 0x1D`).
+const PARKING_LOOP: usize = 0x006F_31C0;
+
+/// Fill the map's places for any parked car with one everyone agrees on, instead
+/// of each game with its own. Returns the cars that were there already.
+pub fn agree_on_parked_cars() -> Vec<Handle> {
+    let mut old = vec![];
+    unsafe {
+        if read::<u8>(PARKING_LOOP) != 0xB8 || read::<u32>(PARKING_LOOP + 1) != (PARKING + 0x1D) as u32 {
+            return old;
+        }
+        for p in (0..PARKING_PLACES).map(|i| PARKING + i * 0x20) {
+            if read::<u8>(p + 0x1D) == 0 || read::<u8>(p + 0x1C) == 0 || read::<i16>(p) >= 0 {
+                continue;
+            }
+            let (model, colours) = protocol::road::parked_car(read(p + 4));
+            write::<i16>(p, model as i16);
+            write::<[u8; 2]>(p + 2, colours);
+            old.extend(Some(read::<i16>(p + 0x18) as Handle).filter(|h| vehicle_ptr(*h).is_some()));
+        }
+    }
+    old
+}
+
+/// The C library's srand() and rand(), which the game uses for everything.
+const FN_SRAND: usize = 0x0082_1B11;
+const FN_RAND: usize = 0x0082_1B1E;
+
+/// Run `f` with the game's dice falling the same way for the same `seed` on
+/// every PC. A car's extra parts (roof rack, load...) are picked with them.
+pub fn with_same_luck<T>(seed: u32, f: impl FnOnce() -> T) -> T {
+    // (`mov ecx, [esp+4]`, and the multiplier in rand())
+    if unsafe { read::<u32>(FN_SRAND + 5) != 0x0424_4C8B || read::<u32>(FN_RAND + 10) != 0x0003_43FD } {
+        return f();
+    }
+    let (srand, rand): (extern "C" fn(u32), extern "C" fn() -> u32) = unsafe { (std::mem::transmute(FN_SRAND), std::mem::transmute(FN_RAND)) };
+    let after = (rand() << 16) ^ rand();
+    srand(seed.wrapping_mul(0x9E37_79B1));
+    let out = f();
+    srand(after);
+    out
 }

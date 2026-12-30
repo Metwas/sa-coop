@@ -22,7 +22,7 @@ In `client-hook`: `game.rs` has addresses, accessors, opcodes and `Cmd` (runs sc
 ```bash
 ./build.sh                                                   # everything into dist/; needs i686-w64-mingw32-gcc
 cargo check -p client-hook -p injector --target i686-pc-windows-gnu   # type-checks the DLL, no mingw needed
-cargo test -p protocol -p gamedata -p server                 # a few seconds
+cargo test --release -p protocol -p gamedata -p server       # (gamedata takes 90 s without --release)
 cargo test --release -p launcher                             # GPU previews against the software reference
 ```
 
@@ -35,7 +35,7 @@ cargo test --release -p launcher                             # GPU previews agai
 
 ## Rules
 
-- **Bump `PROTOCOL_VERSION`** (`protocol/src/lib.rs`, now 17) when any message changes. All players and the server then need the new build.
+- **Bump `PROTOCOL_VERSION`** (`protocol/src/lib.rs`, now 18) when any message changes. All players and the server then need the new build.
 - Addresses are for 1.0 US. Check what's at a hook site before patching it, and leave the feature off if it isn't what's expected.
 - `Detour` turns itself off to call the original function. Never hold a lock across a call into the game: hooks can re-enter.
 - Game text functions keep the pointer they're given: pass memory that stays put (`keep_text` in `story.rs`).
@@ -66,20 +66,24 @@ The approach was learned from [Karimov-Akbar/sa-coop](https://github.com/Karimov
 - After changing a model's paint or parts, call `Turntable::redraw()`. Textures are reused by `Arc` identity.
 - It repaints every frame only while the window has focus.
 
-## Where things stand (2026-12-27)
+## Where things stand (2026-12-29)
 
-`features/mission-sync` is merged into `main` (version 0.2.0, protocol 17).
+Version 0.2.1, protocol 18. `features/mission-sync` is merged into `main`.
 
-- **Linked missions:** played in two real games on one PC, on Drive-By (`sweet4`): waiting at the marker, the start, the cutscene and skipping it, texts, target blips, mission people and car, moving along with the host, failing. **Not tried:** passing a mission, a cutscene left to finish, shooting mission people, a partner riding in a mission car, a partner who isn't CJ, two PCs.
+- **Linked missions:** played in two real games on one PC, on Drive-By (`sweet4`): waiting at the marker, the start, the cutscene and skipping it, texts, target blips, mission people and car, moving along with the host, failing. The owner and their brother have since passed it on two PCs. **Not tried:** a cutscene left to finish, shooting mission people, a partner riding in a mission car, a partner who isn't CJ.
 - Special characters (Sweet, Ryder...; models 290-299) are slots each game fills for itself, so `OwnedPed::special` says who it is and the partner loads them into a slot of its own (`story_character`). Asking the game for a model with no file hangs it for good: `load_model` and `request_model` check `has_file`.
 - Another player's CJ can be built while we're in a car, if we're CJ too. Someone else driving still sees the stand-in (a Grove member) until they stop and get out.
+- **Custom skins** go into special character slots 9 to 6 (`OUR_SLOTS`), never 10: five missions load Big Smoke into 10, and a player whose skin was there turned into him. `custom_model` also checks who's really in the slot.
+- **Players out of range** (300 m): the server only sends their map position, so `moved_on` takes their ped and car away instead of leaving them where last seen.
+- **Traffic** stops for what's in its way, on both sides: the server along the car's route (`protocol/src/road.rs`, `traffic::give_way`), the client for things only it knows of (`room_ahead`), which it then reports with `TrafficHeld`. `traffic_stops_for_what_is_in_the_road` simulates it; `SHOW=1` prints each crash. Cars do queue behind someone who stays standing in Grove Street.
+- **Same cars for everyone:** parking places that take any car get an agreed one (`road::parked_car`), and a car's extra parts are picked with the dice seeded by its id (`with_same_luck`). A parked car that one player shares can still have other extra parts for the rest.
 - **GPU previews:** match the software renderer on nine character skins. Not looked at on real vehicles, nor in the real window.
 
 Next:
 
-1. Play a mission through on two PCs and compare both `client.log`s, lines mentioning `story`.
+1. Compare both PCs' `client.log`s after a mission, lines mentioning `story`.
 2. The mission's title ("Drive-By") only shows for the host: the trigger script prints it before the mission starts, when `story_speaks` is still false.
 3. Look at several vehicles in the Vehicles tab, windows especially.
 4. Fix what that turns up, then consider the limits above (objectives for either player, timers).
-5. Traffic: the owner has seen a car that's been hit drive off differently on the two screens. Traffic is simulated by the server; check whether this still happens.
+5. Traffic: the owner has seen a car that's been hit drive off differently on the two screens. `TrafficHeld` should help with that; check whether it still happens.
 6. The README's "Status" section is out of date: it says the DLL is untested in the game and that weapons and chat aren't synced, which later work and the rest of the README contradict.

@@ -2,15 +2,12 @@
 //! (data/Paths/NODES*.DAT); every client renders the same cars.
 
 use gamedata::RoadGraph;
+use protocol::road::EASY_BRAKE;
 use protocol::{heading_from_dir, Vec3};
 use rand::seq::SliceRandom;
 use rand::Rng;
 
-/// Common civilian cars from vehicles.ide.
-pub const CAR_MODELS: &[u16] = &[
-    400, 401, 404, 405, 410, 418, 419, 421, 422, 426, 436, 445, 466, 467, 474, 475, 479, 491, 492, 496,
-    507, 516, 517, 526, 527, 529, 540, 542, 546, 547, 549, 550, 551, 554, 561, 566, 567, 585, 600,
-];
+pub use protocol::road::CAR_MODELS;
 
 /// Civilian ped models used as traffic drivers (filtered against peds.ide when available).
 pub const DRIVER_MODELS: &[u16] = &[
@@ -21,10 +18,14 @@ pub const DRIVER_MODELS: &[u16] = &[
 pub const CRUISE_SPEED: f32 = 13.0; // m/s ≈ 47 km/h
 const ACCEL: f32 = 3.0;
 const BRAKE: f32 = 9.0;
+/// Where a car waits before a crossing, to the middle of it.
+const WAIT_AT: f32 = 5.5;
 const LANE_OFFSET: f32 = 2.6;
 
 #[derive(Clone, Debug)]
 pub struct Agent {
+    /// where it came from before `from`, if it's been there
+    pub prev: Option<u32>,
     pub from: u32,
     pub to: u32,
     /// 0..1 along the from->to segment
@@ -35,18 +36,29 @@ pub struct Agent {
     pub route: Vec<u32>,
     /// been in a crash: seconds until it moves again
     pub stunned: f32,
+    /// a player's game says it can't go on: seconds until that's old news
+    pub held: f32,
+    /// seconds it's been standing still
+    pub waited: f32,
 }
 
 const ROUTE_AHEAD: usize = 4;
 
-/// Lane-offset end point of segment a->b.
-fn lane_point(g: &RoadGraph, a: u32, b: u32) -> Vec3 {
-    let p0 = node_pos(g, a);
-    let p1 = node_pos(g, b);
-    let d = p1 - p0;
+/// From the middle of the road a->b to its right-hand lane.
+fn to_lane(g: &RoadGraph, a: u32, b: u32) -> Vec3 {
+    let d = node_pos(g, b) - node_pos(g, a);
     let len = d.length_2d().max(0.001);
-    let off = offset_of(g, a, b);
-    Vec3::new(p1.x + d.y / len * off, p1.y - d.x / len * off, p1.z + 0.5)
+    // right-hand perpendicular of (dx, dy) is (dy, -dx)
+    Vec3::new(d.y / len, -d.x / len, 0.0) * offset_of(g, a, b)
+}
+
+/// Where the lane of a->b meets the lane of b->c, so a car turning there
+/// drives through and never jumps from one to the other.
+fn corner(g: &RoadGraph, a: u32, b: u32, c: u32) -> Vec3 {
+    let (p0, p1, p2) = (node_pos(g, a), node_pos(g, b), node_pos(g, c));
+    let (din, dout) = ((p1 - p0).normalized(), (p2 - p1).normalized());
+    let cos = din.x * dout.x + din.y * dout.y;
+    p1 + (to_lane(g, a, b) + to_lane(g, b, c)) * (1.0 / (1.0 + cos).max(0.7))
 }
 
 /// Keep `ROUTE_AHEAD` upcoming nodes planned.
@@ -63,11 +75,11 @@ pub fn plan(g: &RoadGraph, a: &mut Agent, rng: &mut impl Rng) {
 
 /// Upcoming lane points: end of the current segment, then each planned segment.
 pub fn waypoints(g: &RoadGraph, a: &Agent) -> Vec<Vec3> {
-    let mut out = vec![lane_point(g, a.from, a.to)];
-    let mut prev = a.to;
-    for &n in &a.route {
-        out.push(lane_point(g, prev, n));
-        prev = n;
+    let nodes: Vec<u32> = [a.from, a.to].iter().chain(&a.route).copied().collect();
+    let up = Vec3::new(0.0, 0.0, 0.5);
+    let mut out: Vec<Vec3> = nodes.windows(3).map(|n| corner(g, n[0], n[1], n[2]) + up).collect();
+    if let [.., x, y] = nodes[..] {
+        out.push(node_pos(g, y) + to_lane(g, x, y) + up);
     }
     out
 }
@@ -82,31 +94,32 @@ fn node_pos(g: &RoadGraph, i: u32) -> Vec3 {
     Vec3::new(n.x, n.y, n.z)
 }
 
-/// Segment endpoints shifted onto the right-hand lane.
+/// The current segment's ends, on the right-hand lane.
 fn lane_segment(g: &RoadGraph, a: &Agent) -> (Vec3, Vec3) {
-    let p0 = node_pos(g, a.from);
-    let p1 = node_pos(g, a.to);
-    let d = p1 - p0;
-    let len = d.length_2d().max(0.001);
-    let off = offset_of(g, a.from, a.to);
-    // right-hand perpendicular of (dx, dy) is (dy, -dx)
-    let r = Vec3::new(d.y / len, -d.x / len, 0.0) * off;
-    (p0 + r, p1 + r)
+    let r = to_lane(g, a.from, a.to);
+    let s = a.prev.map_or_else(|| node_pos(g, a.from) + r, |p| corner(g, p, a.from, a.to));
+    let e = a.route.first().map_or_else(|| node_pos(g, a.to) + r, |&n| corner(g, a.from, a.to, n));
+    (s, e)
+}
+
+/// Which way it's driving. (Between two corners close together the lane can
+/// come out backwards: then the way the road goes.)
+fn along(g: &RoadGraph, a: &Agent) -> Vec3 {
+    let (s, e) = lane_segment(g, a);
+    let (d, road) = (e - s, node_pos(g, a.to) - node_pos(g, a.from));
+    if d.x * road.x + d.y * road.y > 0.1 * road.length_2d() {
+        d
+    } else {
+        road
+    }
 }
 
 /// Position (slightly above the road so the client's physics can settle it) and heading.
 pub fn pose(g: &RoadGraph, a: &Agent) -> (Vec3, f32) {
     let (s, e) = lane_segment(g, a);
     let p = s.lerp(e, a.t);
-    let d = e - s;
+    let d = along(g, a);
     (Vec3::new(p.x, p.y, p.z + 1.0), heading_from_dir(d.x, d.y))
-}
-
-pub fn direction(g: &RoadGraph, a: &Agent) -> Vec3 {
-    let (s, e) = lane_segment(g, a);
-    let d = e - s;
-    let len = d.length().max(0.001);
-    d * (1.0 / len)
 }
 
 /// Spawn on a random linked node between `min_d` and `max_d` from `center`,
@@ -125,21 +138,26 @@ pub fn spawn(g: &RoadGraph, rng: &mut impl Rng, center: Vec3, players: &[Vec3], 
         if seg.length_2d() < 1.0 || seg.z.abs() > seg.length_2d() {
             continue;
         }
-        let mut a = Agent { from, to, t: rng.gen_range(0.0..1.0), speed: CRUISE_SPEED * 0.6, driver_model: *drivers.choose(rng)?, route: vec![], stunned: 0.0 };
+        if dead_end(g, from, to) {
+            continue;
+        }
+        let mut a = Agent { prev: None, from, to, t: rng.gen_range(0.0..1.0), speed: CRUISE_SPEED * 0.6, driver_model: *drivers.choose(rng)?, route: vec![], stunned: 0.0, held: 0.0, waited: 0.0 };
         plan(g, &mut a, rng);
         return Some(a);
     }
     None
 }
 
-/// Advance one agent. `blocked` = something is right in front of it.
-pub fn step(g: &RoadGraph, a: &mut Agent, dt: f32, blocked: bool, rng: &mut impl Rng) {
+/// Advance one agent, going no faster than `limit` allows for what's in front.
+pub fn step(g: &RoadGraph, a: &mut Agent, dt: f32, limit: f32, rng: &mut impl Rng) {
     a.stunned = (a.stunned - dt).max(0.0);
-    if a.stunned > 0.0 {
+    a.held = (a.held - dt).max(0.0);
+    a.waited = if a.speed < 0.3 { a.waited + dt } else { 0.0 };
+    if a.stunned > 0.0 || a.held > 0.0 {
         a.speed = 0.0;
         return;
     }
-    let target = if blocked { 0.0 } else { CRUISE_SPEED * corner_factor(g, a) };
+    let target = limit.min(CRUISE_SPEED * corner_factor(g, a));
     if a.speed < target {
         a.speed = (a.speed + ACCEL * dt).min(target);
     } else {
@@ -149,7 +167,7 @@ pub fn step(g: &RoadGraph, a: &mut Agent, dt: f32, blocked: bool, rng: &mut impl
     // Walk across as many segments as the distance covers.
     for _ in 0..4 {
         let (s, e) = lane_segment(g, a);
-        let len = (e - s).length().max(0.5);
+        let len = (e - s).length().max(0.1);
         let remaining = (1.0 - a.t) * len;
         if dist < remaining {
             a.t += dist / len;
@@ -158,11 +176,26 @@ pub fn step(g: &RoadGraph, a: &mut Agent, dt: f32, blocked: bool, rng: &mut impl
         dist -= remaining;
         plan(g, a, rng);
         let next = a.route.remove(0);
+        a.prev = Some(a.from);
         a.from = a.to;
         a.to = next;
         a.t = 0.0;
         plan(g, a, rng);
     }
+}
+
+/// Does the road from `at` through `n` soon just end? (Cars turning round
+/// there meet the ones coming in.)
+fn dead_end(g: &RoadGraph, mut at: u32, mut n: u32) -> bool {
+    for _ in 0..12 {
+        let mut on = g.links[n as usize].iter().copied().filter(|&x| x != at);
+        match (on.next(), on.next()) {
+            (None, _) => return true,
+            (Some(x), None) => (at, n) = (n, x),
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Choose the next node like a driver would: mostly straight on, sometimes a
@@ -184,6 +217,9 @@ fn pick_next(g: &RoadGraph, from: u32, at: u32, rng: &mut impl Rng) -> u32 {
         // straight ahead strongly preferred, 90-degree turns still common
         let w = if cos > 0.85 { 6.0 } else { 1.0 + cos.max(0.0) * 2.0 };
         options.push((n, w));
+    }
+    if options.iter().any(|o| !dead_end(g, at, o.0)) {
+        options.retain(|o| !dead_end(g, at, o.0));
     }
     if options.is_empty() {
         // only a hairpin or a dead end left: take the gentlest way out
@@ -242,7 +278,7 @@ pub fn lookahead(g: &RoadGraph, a: &Agent, len: f32) -> Vec<Vec3> {
 
 /// Where two routes cross (2D): distance along each to the crossing point, and
 /// the cosine between their directions there. Same-lane following is left to
-/// `is_ahead`, so nearly parallel routes don't count.
+/// `road::in_the_way`, so nearly parallel routes don't count.
 pub fn crossing(p1: &[Vec3], p2: &[Vec3]) -> Option<(f32, f32)> {
     let mut d1 = 0.0;
     for a in p1.windows(2) {
@@ -275,7 +311,7 @@ pub fn crossing(p1: &[Vec3], p2: &[Vec3]) -> Option<(f32, f32)> {
 
 /// Where two routes conflict: they cross, or they come within 2.8 m of each
 /// other at a shallow angle (a merge into the same lane). Following a car in
-/// the same lane isn't a conflict (that's `is_ahead`'s job), nor is passing
+/// the same lane isn't a conflict (that's `road::in_the_way`'s job), nor is passing
 /// in the opposite lane. Returns the distance along each route to that point.
 pub fn conflict(p1: &[Vec3], p2: &[Vec3]) -> Option<(f32, f32)> {
     let cross = crossing(p1, p2);
@@ -288,23 +324,19 @@ pub fn conflict(p1: &[Vec3], p2: &[Vec3]) -> Option<(f32, f32)> {
             return cross;
         }
     }
-    let mut merge = None;
-    'outer: for &(a, da, dir_a) in &s1 {
+    // The first place they come together. It has to come out the same whichever
+    // car asks, or each thinks it's there first and neither gives way.
+    let sooner = |a: &(f32, f32), b: &(f32, f32)| (a.0 + a.1).total_cmp(&(b.0 + b.1));
+    let mut merge: Option<(f32, f32)> = None;
+    for &(a, da, dir_a) in &s1 {
         for &(b, db, dir_b) in &s2 {
-            if (a - b).length_2d() < 2.8 && (a.z - b.z).abs() < 4.0 {
-                let cos = dir_a.x * dir_b.x + dir_a.y * dir_b.y;
-                if cos < -0.3 {
-                    continue; // oncoming
-                }
-                merge = Some((da, db));
-                break 'outer;
+            // (routes at a wider angle cross; oncoming ones pass)
+            if (a - b).length_2d() < 2.8 && (a.z - b.z).abs() < 4.0 && dir_a.x * dir_b.x + dir_a.y * dir_b.y > 0.5 {
+                merge = merge.into_iter().chain([(da, db)]).min_by(sooner);
             }
         }
     }
-    match (cross, merge) {
-        (Some(c), Some(m)) => Some(if c.0 <= m.0 { c } else { m }),
-        (c, m) => c.or(m),
-    }
+    cross.into_iter().chain(merge).min_by(sooner)
 }
 
 /// Points every `step` metres along a polyline: (point, distance, direction).
@@ -328,16 +360,41 @@ fn sample(p: &[Vec3], step: f32) -> Vec<(Vec3, f32, Vec3)> {
     out
 }
 
-/// True if `other` is within `range` metres ahead of a car at `pos` facing `dir`.
-pub fn is_ahead(pos: Vec3, dir: Vec3, other: Vec3, range: f32) -> bool {
-    let d = other - pos;
-    let dist = d.length();
-    if dist > range || dist < 0.1 || d.z.abs() > 4.0 {
+/// Must a car `d_me` metres from where two routes meet, at `v_me`, let the one
+/// `d_them` from it go first? `before` settles a tie. If so, the most speed
+/// that still lets it stop short of there.
+pub fn give_way(d_me: f32, v_me: f32, d_them: f32, v_them: f32, before: bool) -> Option<f32> {
+    let stop = (2.0 * EASY_BRAKE * (d_me - WAIT_AT).max(0.0)).sqrt();
+    if d_me < 4.0 && d_them < 4.0 {
+        // both right at it: the closer one goes
+        return (d_them < d_me || (d_them == d_me && before)).then_some(0.0);
+    }
+    if d_them < 4.0 {
+        return Some(stop); // they're in it
+    }
+    if d_me < 4.0 {
+        return None;
+    }
+    // whoever's there first goes, and the other waits till they're clear of it
+    let (t_me, t_them) = (d_me / v_me.max(3.0), d_them / v_them.max(3.0));
+    let first = t_them < t_me || (t_them == t_me && before);
+    (first && t_me < t_them + 1.0 + 6.0 / v_them.max(3.0)).then_some(stop)
+}
+
+/// Turn round where it is, as a driver does who can't get through. False if
+/// the road doesn't go back.
+pub fn turn_round(g: &RoadGraph, a: &mut Agent, rng: &mut impl Rng) -> bool {
+    if !g.links[a.to as usize].contains(&a.from) {
         return false;
     }
-    let along = d.x * dir.x + d.y * dir.y;
-    let lateral = (d.x * dir.y - d.y * dir.x).abs();
-    along > 0.0 && lateral < 2.2
+    std::mem::swap(&mut a.from, &mut a.to);
+    a.t = 1.0 - a.t;
+    a.prev = None;
+    a.speed = 0.0;
+    a.waited = 0.0;
+    a.route.clear();
+    plan(g, a, rng);
+    true
 }
 
 #[cfg(test)]
@@ -355,6 +412,12 @@ mod tests {
         // slip road joining the main lane at a shallow angle around x = 20
         let slip = [v(5.0, -6.0), v(20.0, -0.5), v(30.0, 0.0)];
         assert!(conflict(&main, &slip).is_some());
+        // both cars must agree on where, or they both go
+        let swapped = conflict(&slip, &main).unwrap();
+        assert_eq!(conflict(&main, &slip), Some((swapped.1, swapped.0)));
+        let across = [v(18.0, -20.0), v(18.0, 10.0)];
+        assert_eq!(conflict(&main, &across), Some((18.0, 20.0)));
+        assert_eq!(conflict(&across, &main), Some((20.0, 18.0)));
         // a car 10 m ahead in the same lane: following, not a conflict
         let ahead = [v(10.0, 0.0), v(40.0, 0.0)];
         assert!(conflict(&main, &ahead).is_none());
@@ -389,7 +452,8 @@ mod tests {
         assert!(agents.len() > 150);
         for _ in 0..2400 {
             for a in agents.iter_mut() {
-                step(&g, a, 0.05, false, &mut rng);
+                let before = pose(&g, a).0;
+                step(&g, a, 0.05, f32::MAX, &mut rng);
                 assert_eq!(a.route.len(), ROUTE_AHEAD);
                 let mut prev = a.to;
                 for &n in &a.route {
@@ -397,6 +461,7 @@ mod tests {
                     prev = n;
                 }
                 let (pos, _) = pose(&g, a);
+                assert!((pos - before).length_2d() < CRUISE_SPEED * 0.05 + 0.3, "jumped {:.1} m", (pos - before).length_2d());
                 let wps = waypoints(&g, a);
                 assert_eq!(wps.len(), ROUTE_AHEAD + 1);
                 assert!((wps[0] - pos).length_2d() < 200.0, "first waypoint far away");
