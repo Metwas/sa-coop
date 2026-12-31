@@ -1,0 +1,81 @@
+# Builds and publishes a GitHub release, which running launchers then offer as an
+# update. To release: set `version` in Cargo.toml, build once (for Cargo.lock), commit, then
+#   git tag v0.5.0 && git push origin main v0.5.0
+# "Run workflow" on the Actions tab only tests and builds: the files are attached to the run.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# One at a time, in order: GitHub calls the release published last the "latest",
+# and that is the one the launcher offers as an update.
+concurrency:
+  group: release
+
+env:
+  FILES: sa-coop sa-coop-server sa_coop_client.dll sa-coop-injector.exe
+
+jobs:
+  release:
+    # The programs need a glibc at least as new as this one's.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match Cargo.toml version $version"
+            exit 1
+          fi
+
+      # (Rust itself: rustup installs the version in rust-toolchain.toml)
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y gcc-mingw-w64-i686
+          rustup show active-toolchain || rustup toolchain install
+
+      # Tests that need the game's files or a graphics card skip themselves here.
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        run: |
+          ./build.sh
+          git diff --exit-code Cargo.lock
+
+      # What running launchers read to find updates (see crates/launcher/src/update.rs).
+      - name: Describe the release
+        run: |
+          cd dist
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+          for f in $FILES; do
+            jq -n --arg name "$f" --arg url "$base/$f" --arg sum "sha256:$(sha256sum "$f" | cut -d' ' -f1)" \
+              '{name: $name, browser_download_url: $url, digest: $sum}'
+          done | jq -s --arg tag "$GITHUB_REF_NAME" '{tag_name: $tag, assets: .}' > latest.json
+          cat latest.json
+
+      - uses: actions/upload-artifact@v7
+        if: github.ref_type != 'tag'
+        with:
+          name: sa-coop
+          path: dist
+
+      # A draft until every file is uploaded, so launchers never see half a release.
+      - name: Publish
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes $FILES latest.json
+          gh release edit "$GITHUB_REF_NAME" --draft=false

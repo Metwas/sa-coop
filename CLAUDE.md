@@ -42,6 +42,15 @@ cargo test --release -p launcher                             # GPU previews agai
 - Files from players and mods are untrusted: parsers bounds-check and return `None`, never panic.
 - Commit messages: a short plain-English title, then why.
 
+## Releases
+
+Set `version` in `Cargo.toml`, build (for `Cargo.lock`), commit, then `git tag v0.5.0 && git push origin main v0.5.0`. `.github/workflows/release.yml` tests, builds and publishes it, and launchers offer it as an update (`launcher/src/update.rs`).
+
+- The launcher finds updates in the release's `latest.json`. The repo has to stay public for that.
+- An update replaces the four files in `dist/` together. The DLL and injector reach the game's folder when the game is next started.
+- Only a launcher with the other three files beside it can update itself. To try one out, make a debug build and set `SA_COOP_UPDATE_URL` to a local `latest.json`.
+- `install.sh` builds the source it's in, so an old checkout puts an old version back: `git pull` first.
+
 ## Linked story missions
 
 **Design:** only the *story host's* game runs `main.scm` story missions; the others mirror it. Two copies of a mission script would drift apart, since scripts depend on random numbers, timing and local peds.
@@ -68,7 +77,7 @@ The approach was learned from [Karimov-Akbar/sa-coop](https://github.com/Karimov
 
 ## Where things stand (2026-12-31)
 
-Version 0.4.0, protocol 20. `features/mission-sync` is merged into `main`.
+Version 0.5.0, protocol 20. `features/mission-sync` is merged into `main`.
 
 - **Linked missions:** played in two real games on one PC, on Drive-By (`sweet4`): waiting at the marker, the start, the cutscene and skipping it, texts, target blips, mission people and car, moving along with the host, failing. The owner and their brother have since passed it on two PCs. **Not tried:** a cutscene left to finish, shooting mission people, a partner riding in a mission car, a partner who isn't CJ.
 - Special characters (Sweet, Ryder...; models 290-299) are slots each game fills for itself, so `OwnedPed::special` says who it is and the partner loads them into a slot of its own (`story_character`). Asking the game for a model with no file hangs it for good: `load_model` and `request_model` check `has_file`.

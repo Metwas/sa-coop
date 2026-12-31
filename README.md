@@ -3,7 +3,8 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.4.0-fc8c38" alt="Version 0.4.0">
+  <a href="https://github.com/Metwas/sa-coop/releases/latest"><img src="https://img.shields.io/github/v/release/Metwas/sa-coop?color=fc8c38&label=release" alt="Latest release"></a>
+  <a href="https://github.com/Metwas/sa-coop/actions/workflows/release.yml"><img src="https://github.com/Metwas/sa-coop/actions/workflows/release.yml/badge.svg" alt="Release build status"></a>
   <img src="https://img.shields.io/badge/game-GTA%20San%20Andreas%201.0%20US-555" alt="For GTA San Andreas 1.0 US">
   <img src="https://img.shields.io/badge/platform-Linux%20(Proton)-555" alt="Platform: Linux, through Proton">
   <img src="https://img.shields.io/badge/built%20with-Rust-555" alt="Built with Rust">
@@ -38,13 +39,19 @@ The script asks for your password to install the build tools. It then finds your
 
 - **Your original files are kept** in the game's `backups` folder. *Verify integrity of game files* in Steam puts everything back.
 - **Old saves don't work.** Saves made with the Steam version crash 1.0, so start a new game.
-- **Everyone needs the same version of the mod.** It's shown at the bottom right of the launcher. To update, run `git pull`, then `./install.sh` again.
+- **Everyone needs the same version of the mod.** It's shown at the bottom right of the launcher.
 
 | Option | What it does |
 |---|---|
 | `--game DIR` | Use a game folder the script didn't find |
 | `--skip-deps` | Don't install build tools |
 | `--skip-downgrade` | Leave the game's version alone |
+
+### Updates
+
+The launcher looks for a new release on GitHub when it starts and every six hours, or when you click **Settings → Check for updates**. Nothing is downloaded until you click **Update**. The files are checked against the release's checksums and replaced together, then **Restart** opens the new version. Do this on every PC you play on, and stop your server first if you're hosting.
+
+If you changed the code yourself, update with `git pull` and `./install.sh` instead.
 
 ## Play together
 

@@ -8,6 +8,7 @@ mod status;
 mod theme;
 mod handling;
 mod mods;
+mod update;
 mod vehicles;
 mod viewer;
 
@@ -17,14 +18,16 @@ use protocol::{ClothingItem, ServerInfo, CJ_SKIN, DEFAULT_PORT, PROTOCOL_VERSION
 use server::{ServerConfig, ServerHandle};
 use settings::Settings;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 fn main() -> eframe::Result {
+    update::init();
     // Log to ~/.config/sa-coop/launcher.log (and stderr), and record crashes there.
     let log_path = settings::config_dir().join("launcher.log");
     let _ = std::fs::create_dir_all(settings::config_dir());
-    let mut builder = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,launcher=info,server=info"));
+    let mut builder = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,sa_coop=info,server=info"));
     if let Ok(f) = std::fs::File::create(&log_path) {
         builder.target(env_logger::Target::Pipe(Box::new(f)));
     }
@@ -50,16 +53,26 @@ fn main() -> eframe::Result {
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
-    eframe::run_native("SA Co-op", opts, Box::new(|cc| {
+    let restart = std::rc::Rc::new(std::cell::Cell::new(None));
+    let after = restart.clone();
+    eframe::run_native("SA Co-op", opts, Box::new(move |cc| {
         theme::install(&cc.egui_ctx);
         let state = cc.wgpu_render_state.as_ref().ok_or("no graphics card to draw with")?;
         let mut app = App::new(std::sync::Arc::new(gpu::Gpu::new(state)));
+        app.restart = restart;
         let icon = icon();
         let img = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
         let opts = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
         app.logo = Some(cc.egui_ctx.load_texture("logo", img, opts));
         Ok(Box::new(app))
-    }))
+    }))?;
+    // Only now: the old copy has saved its settings and let go of its files.
+    if let Some(launcher) = after.take() {
+        if let Err(e) = std::process::Command::new(&launcher).spawn() {
+            log::error!("couldn't start {}: {e}", launcher.display());
+        }
+    }
+    Ok(())
 }
 
 /// The app's emblem (window icon and header logo).
@@ -90,13 +103,30 @@ enum BgResult {
     Master(Result<Vec<(String, ServerInfo)>, String>),
     Manual(String, Option<(SocketAddr, ServerInfo)>),
     Launch(Result<String, String>),
+    /// the answer, and whether the player asked
+    UpdateCheck(Result<Option<update::Update>, String>, bool),
+    UpdateDone(update::Update, Result<PathBuf, String>),
     /// what connecting is up to
     Progress(String),
     /// answer from a server on this PC's host port (None = nothing there)
     Probe(Option<ServerInfo>),
 }
 
+/// What the update banner is offering.
+enum UpdateStep {
+    Idle,
+    Available(update::Update, Option<String>),
+    Installing(String),
+    Installed(String, PathBuf),
+}
+
+const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+
 struct App {
+    update: UpdateStep,
+    last_update_check: Instant,
+    /// the launcher to start once this one has closed, after an update
+    restart: std::rc::Rc<std::cell::Cell<Option<PathBuf>>>,
     logo: Option<egui::TextureHandle>,
     viewer: viewer::Viewer,
     vehicles: vehicles::VehiclesTab,
@@ -132,6 +162,9 @@ impl App {
         let (tx, rx) = channel();
         let settings = Settings::load();
         let mut app = App {
+            update: UpdateStep::Idle,
+            last_update_check: Instant::now(),
+            restart: Default::default(),
             logo: None,
             viewer: viewer::Viewer::new(gpu.clone()),
             vehicles: vehicles::VehiclesTab::new(std::env::args().any(|a| a == "--handling"), gpu),
@@ -166,6 +199,7 @@ impl App {
         };
         app.reload_game_data();
         app.refresh_servers();
+        app.check_updates(false);
         app
     }
 
@@ -294,6 +328,71 @@ impl App {
         });
     }
 
+    fn check_updates(&mut self, asked: bool) {
+        self.last_update_check = Instant::now();
+        if matches!(self.update, UpdateStep::Installing(_) | UpdateStep::Installed(..)) {
+            return;
+        }
+        if asked {
+            self.status = "Checking for updates...".into();
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || drop(tx.send(BgResult::UpdateCheck(update::check(), asked))));
+    }
+
+    fn install_update(&mut self, u: update::Update) {
+        self.update = UpdateStep::Installing(u.version.clone());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = update::install(&u);
+            let _ = tx.send(BgResult::UpdateDone(u, result));
+        });
+    }
+
+    /// A bar under the tabs while there's an update to install.
+    fn update_bar(&mut self, ui: &mut egui::Ui) {
+        let (text, button) = match &self.update {
+            UpdateStep::Idle => return,
+            UpdateStep::Available(_, Some(e)) => (format!("Update failed: {e}"), Some("Try again")),
+            UpdateStep::Available(u, None) => (
+                format!("SA Co-op {} is out. Everyone you play with needs the same version.", u.version),
+                Some(if update::can_install() { "Update" } else { "View release" }),
+            ),
+            UpdateStep::Installing(v) => (format!("Downloading SA Co-op {v}..."), None),
+            UpdateStep::Installed(v, _) => (format!("SA Co-op {v} is installed. Restart the launcher to use it."), Some("Restart")),
+        };
+        let busy = self.hosting() || self.launching;
+        let mut clicked = false;
+        ui.add_space(8.0);
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(text).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match button {
+                    Some(b) => {
+                        let r = ui.add_enabled(!busy, theme::primary(b)).on_disabled_hover_text("Stop your server first: restarting would disconnect everyone.");
+                        clicked = r.clicked();
+                    }
+                    None => drop(ui.spinner()),
+                });
+            });
+        });
+        if !clicked {
+            return;
+        }
+        match std::mem::replace(&mut self.update, UpdateStep::Idle) {
+            UpdateStep::Available(u, _) if update::can_install() => self.install_update(u),
+            UpdateStep::Installed(v, launcher) => {
+                self.restart.set(Some(launcher.clone()));
+                self.update = UpdateStep::Installed(v, launcher);
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            step => {
+                self.update = step;
+                ui.ctx().open_url(egui::OpenUrl::new_tab(update::RELEASES_PAGE));
+            }
+        }
+    }
+
     fn merge_servers(&mut self, list: Vec<ListedServer>, source: &'static str) {
         self.servers.retain(|s| s.source != source);
         for s in list {
@@ -339,6 +438,38 @@ impl App {
                     self.external_server = if self.hosting() { None } else { info };
                 }
                 BgResult::Progress(s) => self.status = s,
+                BgResult::UpdateCheck(result, asked) => {
+                    if matches!(self.update, UpdateStep::Installing(_) | UpdateStep::Installed(..)) {
+                        continue;
+                    }
+                    match result {
+                        Ok(Some(u)) => {
+                            log::info!("version {} is out", u.version);
+                            self.status.clear();
+                            self.update = UpdateStep::Available(u, None);
+                        }
+                        Ok(None) if asked => self.status = "You have the latest version.".into(),
+                        Ok(None) => {}
+                        Err(e) => {
+                            log::warn!("couldn't check for updates: {e}");
+                            if asked {
+                                self.status = format!("Couldn't check for updates: {e}");
+                            }
+                        }
+                    }
+                }
+                BgResult::UpdateDone(u, result) => {
+                    self.update = match result {
+                        Ok(launcher) => {
+                            log::info!("updated to {}", u.version);
+                            UpdateStep::Installed(u.version, launcher)
+                        }
+                        Err(e) => {
+                            log::warn!("update failed: {e}");
+                            UpdateStep::Available(u, Some(e))
+                        }
+                    }
+                }
                 BgResult::Launch(res) => {
                     self.launching = false;
                     self.vehicles.opened();
@@ -356,6 +487,11 @@ impl App {
 
     fn connect(&mut self, addr: String) {
         if self.launching {
+            return;
+        }
+        // The game would get the new client from this old launcher.
+        if matches!(self.update, UpdateStep::Installing(_) | UpdateStep::Installed(..)) {
+            self.status = "Restart the launcher first, to finish the update.".into();
             return;
         }
         self.launching = true;
@@ -809,6 +945,9 @@ impl App {
                     Err(e) => format!("Install failed: {e}"),
                 };
             }
+            if ui.button("Check for updates").clicked() {
+                self.check_updates(true);
+            }
         });
         ui.label(&self.status);
         ui.add_space(12.0);
@@ -866,6 +1005,9 @@ impl eframe::App for App {
         if self.scanning > 0 {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
+        if self.last_update_check.elapsed() > UPDATE_CHECK_EVERY {
+            self.check_updates(false);
+        }
         if self.last_probe.elapsed() > Duration::from_secs(3) {
             self.probe_local_server();
         }
@@ -900,6 +1042,7 @@ impl eframe::App for App {
             });
             ui.add_space(8.0);
             theme::card(ui, |ui| self.server_bar(ui));
+            self.update_bar(ui);
         });
         egui::Panel::bottom("statusbar").frame(bar_frame(ui).inner_margin(egui::Margin::symmetric(16, 6))).show(ui, |ui| {
             ui.horizontal(|ui| {
