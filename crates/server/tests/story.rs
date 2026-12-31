@@ -213,3 +213,53 @@ fn shares_the_mod_shop_and_takes_back_spawned_cars() {
     b.wait("gone", |m| *m == ServerMsg::VehicleRemoved { id });
     drop(s);
 }
+
+#[test]
+fn hijacks_count_once_they_happen_and_seats_change() {
+    let _s = serve(17936);
+    let (mut a, mut b) = (Client::connect(17936, "A"), Client::connect(17936, "B"));
+    a.stand(GROVE);
+    b.stand(GROVE);
+    let (ann, bob) = (Occupant::Player(a.id), Occupant::Player(b.id));
+    // a mission's car, with its driver and nobody else
+    let car = LocalVehicle { model: 492, colors: [1, 2], pos: GROVE, heading: 0.0 };
+    a.send(ClientMsg::ShareVehicle { tag: 5, vehicle: VehicleRef::Local(car), npcs: 1 });
+    let ServerMsg::VehicleShared { info, .. } = a.wait("shared", |m| matches!(m, ServerMsg::VehicleShared { .. })) else { unreachable!() };
+    let id = info.id;
+    let vehicle = VehicleRef::Net(id);
+    a.wait("the driver", |m| matches!(m, ServerMsg::Occupancy { driver: Some(Occupant::Npc), .. }));
+
+    // B sets off to hijack it and thinks better of it: nobody hears a thing
+    b.send(ClientMsg::EnterRequest { vehicle, hijack: true, max_passengers: 3 });
+    b.wait("go ahead", |m| *m == ServerMsg::EnterGranted { vehicle: id, seat: Seat::Driver, jacking: Some(Occupant::Npc) });
+    b.stand(GROVE);
+    b.send(ClientMsg::ExitVehicle { vehicle: id });
+    b.send(ClientMsg::Hijacked { vehicle: id }); // too late
+    a.never("cancelled", |m| matches!(m, ServerMsg::Occupancy { .. } | ServerMsg::VehicleSpawned(_)));
+
+    // this time it happens
+    b.send(ClientMsg::EnterRequest { vehicle, hijack: true, max_passengers: 3 });
+    b.send(ClientMsg::Hijacked { vehicle: id });
+    a.wait("hijacked", |m| matches!(m, ServerMsg::Occupancy { driver, .. } if *driver == Some(bob)));
+
+    // A rides along, B moves over, and A takes the wheel from the inside
+    a.send(ClientMsg::EnterRequest { vehicle, hijack: false, max_passengers: 3 });
+    a.wait("a seat", |m| matches!(m, ServerMsg::EnterGranted { seat: Seat::Passenger(0), .. }));
+    a.send(ClientMsg::Passenger { vehicle: id, seat: Seat::Passenger(0), pos: GROVE });
+    a.log.clear();
+    b.send(ClientMsg::Driving(VehicleState { id, pos: GROVE, ..Default::default() }));
+    b.log.clear();
+    b.send(ClientMsg::NextSeat { vehicle: id });
+    b.wait("the back", |m| matches!(m, ServerMsg::EnterGranted { seat: Seat::Passenger(1), jacking: None, .. }));
+    a.wait("nobody drives", |m| matches!(m, ServerMsg::Occupancy { driver: None, passengers, .. } if passengers[..] == [Some(ann), Some(bob), None]));
+    b.send(ClientMsg::Passenger { vehicle: id, seat: Seat::Passenger(1), pos: GROVE });
+    b.send(ClientMsg::NextSeat { vehicle: id });
+    b.wait("the other side", |m| matches!(m, ServerMsg::EnterGranted { seat: Seat::Passenger(2), .. }));
+    b.send(ClientMsg::NextSeat { vehicle: id });
+    b.wait("round to the wheel", |m| matches!(m, ServerMsg::EnterGranted { seat: Seat::Driver, .. }));
+    b.send(ClientMsg::Driving(VehicleState { id, pos: GROVE, ..Default::default() }));
+    a.send(ClientMsg::EnterRequest { vehicle, hijack: true, max_passengers: 3 });
+    a.wait("the wheel", |m| *m == ServerMsg::EnterGranted { vehicle: id, seat: Seat::Driver, jacking: Some(bob) });
+    b.wait("pushed out", |m| *m == ServerMsg::Ejected { vehicle: id, by: a.id });
+    b.wait("only A in it", |m| matches!(m, ServerMsg::Occupancy { driver, passengers, .. } if *driver == Some(ann) && passengers.iter().all(|p| p.is_none())));
+}

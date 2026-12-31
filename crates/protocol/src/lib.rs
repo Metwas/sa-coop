@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ops::{Add, Mul, RangeInclusive, Sub};
 use std::time::{Duration, Instant};
 
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
 pub const DEFAULT_PORT: u16 = 7777;
 /// LAN discovery broadcasts a `Discover` to every port in this range.
 pub const DISCOVERY_PORTS: RangeInclusive<u16> = 7777..=7786;
@@ -160,6 +160,14 @@ impl MoveState {
             s if s < 6.2 => MoveState::Run,
             _ => MoveState::Sprint,
         }
+    }
+
+    /// The same for someone already moving like `now`: only changes once the
+    /// speed is clearly past the limit, so it doesn't flicker at one.
+    pub fn follow(now: MoveState, speed: f32) -> Self {
+        let new = Self::from_speed(speed);
+        let margin = 0.12 * speed;
+        if Self::from_speed(speed - margin) == now || Self::from_speed(speed + margin) == now { now } else { new }
     }
 }
 
@@ -451,6 +459,11 @@ pub enum ClientMsg {
         max_passengers: u8,
     },
     ExitVehicle { vehicle: VehicleId },
+    /// The hijack we were granted is really happening: the driver's coming
+    /// out. Until this, nobody else is told and the driver keeps the seat.
+    Hijacked { vehicle: VehicleId },
+    /// We sit in this one: the next free seat, please.
+    NextSeat { vehicle: VehicleId },
     SetAppearance(Appearance),
     Chat(String),
     StartMission { id: String },
@@ -697,6 +710,18 @@ pub fn dir_from_heading(h: f32) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pace_doesnt_flicker_at_a_limit() {
+        use MoveState::*;
+        // jogging at about the speed where sprinting starts
+        assert!([6.1, 6.3, 6.0, 6.4].iter().all(|s| MoveState::follow(Run, *s) == Run));
+        assert!([6.1, 6.3, 6.0, 6.4].iter().all(|s| MoveState::follow(Sprint, *s) == Sprint));
+        assert_eq!(MoveState::follow(Run, 8.0), Sprint);
+        assert_eq!(MoveState::follow(Sprint, 5.0), Run);
+        assert_eq!(MoveState::follow(Run, 0.0), Still);
+        assert_eq!(MoveState::follow(Still, 1.0), Walk);
+    }
 
     #[test]
     fn reliable_roundtrip_and_dedup() {

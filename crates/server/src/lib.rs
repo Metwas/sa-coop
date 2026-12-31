@@ -190,6 +190,8 @@ struct Player {
     spawned: Vec<VehicleId>,
     /// when the current seat was granted, until the client reports being in it
     entering_since: Option<Instant>,
+    /// the car they're about to hijack; its driver keeps the seat until they do
+    hijacking: Option<VehicleId>,
 }
 
 struct Ped {
@@ -519,6 +521,7 @@ impl Server {
                 last_spawn: Instant::now() - Duration::from_secs(5),
                 spawned: vec![],
                 entering_since: None,
+                hijacking: None,
             },
         );
         self.by_addr.insert(addr, id);
@@ -576,6 +579,9 @@ impl Server {
                 self.relay_near(pid, state.pos, &ServerMsg::PlayerOnFoot { id: pid, state });
             }
             ClientMsg::Driving(state) => {
+                if self.players[&pid].hijacking == Some(state.id) {
+                    self.on_hijacked(pid, state.id);
+                }
                 let is_driver = self.vehicles.get(&state.id).is_some_and(|v| v.info.driver == Some(Occupant::Player(pid)));
                 if !is_driver {
                     return;
@@ -649,7 +655,8 @@ impl Server {
             ClientMsg::VehicleSync(state) => {
                 let Some(v) = self.vehicles.get_mut(&state.id) else { return };
                 // the mission's people can be driving players around
-                let driven = if v.story.is_some() { matches!(v.info.driver, Some(Occupant::Player(_))) } else { v.has_players() };
+                // or sit in one that nobody's driving
+                let driven = matches!(v.info.driver, Some(Occupant::Player(_)));
                 if v.owner != Some(pid) || driven || v.traffic.is_some() {
                     return;
                 }
@@ -666,7 +673,19 @@ impl Server {
                 }
             }
             ClientMsg::EnterRequest { vehicle, hijack, max_passengers } => self.on_enter(pid, vehicle, hijack, max_passengers),
+            ClientMsg::Hijacked { vehicle } => {
+                if self.players[&pid].hijacking == Some(vehicle) {
+                    self.on_hijacked(pid, vehicle);
+                }
+            }
+            ClientMsg::NextSeat { vehicle } => self.on_next_seat(pid, vehicle),
             ClientMsg::ExitVehicle { vehicle } => {
+                let p = self.players.get_mut(&pid).unwrap();
+                if p.hijacking == Some(vehicle) {
+                    // changed their mind: nothing's happened yet
+                    p.hijacking = None;
+                    p.entering_since = None;
+                }
                 if self.players[&pid].vehicle.map(|(v, _)| v) == Some(vehicle) {
                     self.players.get_mut(&pid).unwrap().vehicle = None;
                     self.free_seat(vehicle, pid);
@@ -956,39 +975,100 @@ impl Server {
             VehicleRef::Local(lv) => self.register_local_vehicle(lv),
         };
 
-        // Leave any current seat first.
-        if let Some((old, _)) = self.players.get_mut(&pid).unwrap().vehicle.take() {
-            self.free_seat(old, pid);
-        }
-
-        let v = self.vehicles.get_mut(&vid).unwrap();
+        let Some(v) = self.vehicles.get_mut(&vid) else { return };
         let maxp = (max_passengers as usize).min(MAX_PASSENGERS);
         v.info.max_passengers = maxp as u8;
         v.info.passengers.resize(maxp, None);
+        let driver = v.info.driver;
+        let free = v.info.passengers.iter().position(|s| s.is_none());
 
-        let me = Occupant::Player(pid);
-        let (seat, jacking) = if hijack {
-            match v.info.driver {
-                None => (Seat::Driver, None),
-                Some(o) if o == me => (Seat::Driver, None),
-                Some(o) => (Seat::Driver, Some(o)),
+        // Leave any other car first.
+        let p = self.players.get_mut(&pid).unwrap();
+        p.hijacking = None;
+        let inside = p.vehicle.is_some_and(|(c, _)| c == vid) && p.entering_since.is_none();
+        if !inside {
+            if let Some((old, _)) = p.vehicle.take() {
+                self.free_seat(old, pid);
             }
-        } else if v.info.driver.is_none() {
-            (Seat::Driver, None)
-        } else if let Some(i) = v.info.passengers.iter().position(|s| s.is_none()) {
-            (Seat::Passenger(i as u8), None)
+        }
+
+        if let (true, false, Some((_, seat))) = (inside, hijack, self.players[&pid].vehicle) {
+            // they're in it already: there they stay
+            self.take_seat(pid, vid, seat);
+            return;
+        }
+        if hijack && !inside && driver.is_some_and(|o| o != Occupant::Player(pid)) {
+            // They still have to walk over and pull the driver out, and may think
+            // better of it: the seat changes hands when they say it's happened.
+            let p = self.players.get_mut(&pid).unwrap();
+            p.hijacking = Some(vid);
+            p.entering_since = Some(Instant::now());
+            self.send(pid, ServerMsg::EnterGranted { vehicle: vid, seat: Seat::Driver, jacking: driver }, true);
+            return;
+        }
+        let seat = if hijack || driver.is_none() {
+            Seat::Driver
+        } else if let Some(i) = free {
+            Seat::Passenger(i as u8)
         } else {
             let reason = if maxp == 0 { "No passenger seat. Hold F to hijack the driver" } else { "Vehicle is full. Hold F to hijack the driver" };
             self.send(pid, ServerMsg::EnterDenied { reason: reason.into() }, true);
             return;
         };
+        self.take_seat(pid, vid, seat);
+    }
 
+    /// A hijack that's really happening.
+    fn on_hijacked(&mut self, pid: PlayerId, vid: VehicleId) {
+        self.players.get_mut(&pid).unwrap().hijacking = None;
+        if self.vehicles.contains_key(&vid) {
+            // (they know the seat is theirs)
+            self.seat_player(pid, vid, Seat::Driver);
+        }
+    }
+
+    /// The next free seat of the car they're in, driver's seat included.
+    fn on_next_seat(&mut self, pid: PlayerId, vid: VehicleId) {
+        let Some((_, now)) = self.players[&pid].vehicle.filter(|(c, _)| *c == vid) else { return };
+        let Some(v) = self.vehicles.get(&vid) else { return };
+        let seats: Vec<Option<Occupant>> = std::iter::once(v.info.driver).chain(v.info.passengers.iter().copied()).collect();
+        let at = match now {
+            Seat::Driver => 0,
+            Seat::Passenger(i) => i as usize + 1,
+        };
+        match (1..seats.len()).map(|n| (at + n) % seats.len()).find(|i| seats[*i].is_none()) {
+            Some(0) => self.take_seat(pid, vid, Seat::Driver),
+            Some(i) => self.take_seat(pid, vid, Seat::Passenger(i as u8 - 1)),
+            None => self.send(pid, ServerMsg::EnterDenied { reason: "No other seat is free".into() }, true),
+        }
+    }
+
+    /// Seats them there, and whoever has that seat is out of the car.
+    fn take_seat(&mut self, pid: PlayerId, vid: VehicleId, seat: Seat) {
+        let jacking = self.seat_player(pid, vid, seat);
+        self.send(pid, ServerMsg::EnterGranted { vehicle: vid, seat, jacking }, true);
+    }
+
+    fn seat_player(&mut self, pid: PlayerId, vid: VehicleId, seat: Seat) -> Option<Occupant> {
+        let me = Occupant::Player(pid);
+        let v = self.vehicles.get_mut(&vid).unwrap();
+        let had = match seat {
+            Seat::Driver => v.info.driver,
+            Seat::Passenger(i) => v.info.passengers[i as usize],
+        };
+        let jacking = had.filter(|o| *o != me);
+        // (from another seat of the same car)
+        for s in std::iter::once(&mut v.info.driver).chain(v.info.passengers.iter_mut()) {
+            if *s == Some(me) {
+                *s = None;
+            }
+        }
         match seat {
             Seat::Driver => v.info.driver = Some(me),
             Seat::Passenger(i) => v.info.passengers[i as usize] = Some(me),
         }
         let mut converted = false;
-        if jacking == Some(Occupant::Npc) || (seat == Seat::Driver && v.traffic.is_some()) {
+        if seat == Seat::Driver && (jacking == Some(Occupant::Npc) || v.traffic.is_some()) {
             // A player now drives this ex-traffic car.
             v.traffic = None;
             v.info.traffic = false;
@@ -1012,8 +1092,8 @@ impl Server {
         if converted {
             self.broadcast(ServerMsg::VehicleSpawned(info.clone()), true, None);
         }
-        self.send(pid, ServerMsg::EnterGranted { vehicle: vid, seat, jacking }, true);
         self.broadcast(ServerMsg::Occupancy { vehicle: vid, driver: info.driver, passengers: info.passengers }, true, None);
+        jacking
     }
 
     /// A client found a vehicle in its own world. Reuse a nearby registered one
@@ -1267,7 +1347,7 @@ impl Server {
             .players
             .values()
             .filter(|p| p.entering_since.is_some_and(|t| t.elapsed() < ENTER_GRACE))
-            .filter_map(|p| p.vehicle.map(|(v, _)| v))
+            .filter_map(|p| p.hijacking.or(p.vehicle.map(|(v, _)| v)))
             .collect();
         // Every car's next stretch of road: traffic along its route, player cars
         // along their velocity. Used to give way at junctions.
@@ -1722,6 +1802,7 @@ mod tests {
             last_spawn: now,
             spawned: vec![],
             entering_since: None,
+            hijacking: None,
         });
         let roads = s.roads.take()?;
         let me = VehicleState { pos: at, forward: Vec3::new(0.0, 1.0, 0.0), right: Vec3::new(1.0, 0.0, 0.0), ..Default::default() };

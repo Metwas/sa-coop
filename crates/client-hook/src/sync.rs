@@ -7,6 +7,8 @@
 //!   the car towards the extrapolated server state, so physics and wheels stay natural.
 //! * Traffic: spawned and steered from server state only; local traffic is disabled.
 //! * F key: tap = any free seat (driver first), hold = hijack the driver seat.
+//!   Riding along: tap = get out (or jump, if it's moving), hold = take the wheel.
+//!   J: the next free seat.
 
 use protocol::interp::Timeline;
 use crate::game::{self, op, Cmd, Handle};
@@ -39,6 +41,13 @@ fn now_ms() -> f64 {
 }
 const HOLD_TO_HIJACK: Duration = Duration::from_millis(450);
 const ENTER_RANGE: f32 = 7.0;
+/// how long climbing in may take before we put them in the seat
+const ENTER_STALLED: Duration = Duration::from_millis(3500);
+/// ... and this long after they last did something about it
+const ENTER_IDLE: Duration = Duration::from_millis(1200);
+const ENTER_LONGEST: Duration = Duration::from_millis(7500);
+/// at the door: what someone climbing in plays
+const CLIMBING_IN: [&str; 7] = ["CAR_shuffle_RHS", "CAR_open_LHS", "CAR_open_RHS", "CAR_pullout_LHS", "CAR_pullout_RHS", "CAR_getin_LHS", "CAR_getin_RHS"];
 const SPAWN_RADIUS: f32 = 220.0;
 const DESPAWN_RADIUS: f32 = 270.0;
 const TRAFFIC_STALE: Duration = Duration::from_secs(6);
@@ -52,6 +61,7 @@ const CJ_STAND_IN: u16 = 105;
 const VK_F: i32 = 0x46;
 const VK_RETURN: i32 = 0x0D;
 const VK_F5: i32 = 0x74;
+const VK_J: i32 = 0x4A;
 /// Save slot used by quicksave (F5) and autosave after missions (slot 8 in the menu).
 const QUICKSAVE_SLOT: u8 = 7;
 const MISSION_START_RADIUS: f32 = 3.0;
@@ -71,11 +81,18 @@ struct RemotePlayer {
     /// when the server last sent how they move (it does while they're near)
     heard: Instant,
     task_target: Vec3,
+    /// the way they were going when the order was given
+    task_dir: Vec3,
     task_mode: i32,
     task_time: Instant,
+    /// how they're moving, without flickering between two
+    pace: MoveState,
+    steered: Instant,
     crouched: bool,
     seat: Option<(VehicleId, Seat)>,
     seat_task: Option<Instant>,
+    /// last seen climbing in
+    climbing: Instant,
     leave_task: Option<Instant>,
     /// weapon currently given to the stand-in
     weapon: u8,
@@ -252,6 +269,19 @@ pub struct Sync {
     entering: Option<(VehicleId, Seat, Instant, bool)>,
     /// the granted entry is a hijack (the occupant gets dragged out on purpose)
     enter_jacking: bool,
+    /// a hijack that hasn't happened yet: the car's driver when we set off
+    /// (0 = nobody in it here). Nobody else knows of it until it does.
+    hijack: Option<usize>,
+    /// it's a change of seat in the car we're in
+    enter_inside: bool,
+    /// through the door already: too late to change our mind
+    enter_sure: bool,
+    enter_tried: Instant,
+    /// last seen walking to the car or climbing in
+    climbing: Instant,
+    /// told to get out of the car we ride in
+    leaving: Instant,
+    prev_j: bool,
     /// we already warped in after the door animation stalled
     enter_warped: bool,
     pending_req: Option<(Instant, Option<LocalCar>)>,
@@ -287,6 +317,7 @@ pub struct Sync {
     /// F/Enter still held since our last enter request: keep the game's own
     /// enter/exit button swallowed so it doesn't throw us straight back out
     f_latch: bool,
+    f_seen: Instant,
 }
 
 fn key_down(vk: i32) -> bool {
@@ -357,6 +388,13 @@ impl Sync {
             my_seat: None,
             entering: None,
             enter_jacking: false,
+            hijack: None,
+            enter_inside: false,
+            enter_sure: false,
+            enter_tried: past,
+            climbing: past,
+            leaving: past,
+            prev_j: false,
             enter_warped: false,
             pending_req: None,
             auto_register_at: past,
@@ -424,6 +462,7 @@ impl Sync {
             net_peds: HashMap::new(),
             menu_peds: vec![],
             f_latch: false,
+            f_seen: past,
             tuning_data,
             vehicle_models,
             tune_page: None,
@@ -498,13 +537,19 @@ impl Sync {
 
         let in_car = Cmd::new(op::IS_CHAR_IN_ANY_CAR).i(pchar).run().cond;
         let car = if in_car { Some(Cmd::new(op::STORE_CAR_CHAR_IS_IN_NO_SAVE).i(pchar).out(0).run().handle(0)) } else { None };
-        if self.f_latch && !key_down(VK_F) && !key_down(VK_RETURN) {
+        // (a moment after it's let go: the game's own look at the keys is a bit
+        // older, and to whoever's just taken the wheel it'd mean "get out")
+        if key_down(VK_F) || key_down(VK_RETURN) {
+            self.f_seen = Instant::now();
+        } else if self.f_seen.elapsed() > Duration::from_millis(150) {
             self.f_latch = false;
         }
         // Only block the game's own enter/exit button when it would grab a car
         // (shop menus, the phone etc. use the same key to leave).
         let car_near = !in_car && vehicle_within(unsafe { game::position(me_ptr) }, 8.0);
-        crate::SWALLOW_ENTER.store(car_near || self.f_latch, Ordering::Relaxed);
+        // The game never lets a passenger out: that's ours to do.
+        let riding = in_car && matches!(self.my_seat, Some((_, Seat::Passenger(_))));
+        crate::SWALLOW_ENTER.store(car_near || riding || self.f_latch, Ordering::Relaxed);
 
         stage!(format!("in_car={in_car} car={car:?}"));
         // Building one takes a CJ body: ours (in a car too: the game moves the
@@ -528,10 +573,16 @@ impl Sync {
             self.powers.update_blasts(dt);
         }
         stage!("local done");
-        if !in_car && self.chat.is_none() {
-            self.update_f_key(me_ptr);
-        } else if self.chat.is_some() {
+        if self.chat.is_some() || self.menu.open {
+            // what's typed, or chosen with Enter, isn't for the car
             self.f_since = None;
+            self.f_latch |= key_down(VK_F) || key_down(VK_RETURN);
+            self.prev_j = true;
+        } else {
+            if !in_car || riding {
+                self.update_f_key(me_ptr, pchar, car);
+            }
+            self.update_seat_key(car);
         }
         let my_pos = unsafe { game::position(me_ptr) };
         self.update_linked(me_ptr, pchar);
@@ -1243,7 +1294,7 @@ impl Sync {
                 } else {
                     self.spawned = false;
                 }
-                game::help_message(&format!("Connected to {server_name}. Tap F: get in. Hold F: hijack the driver."));
+                game::help_message(&format!("Connected to {server_name}. Tap F: get in. Hold F: hijack the driver. J: change seats."));
             }
             ServerMsg::Rejected { reason } => {
                 crate::log!("rejected: {reason}");
@@ -1276,10 +1327,14 @@ impl Sync {
                         state_time: now,
                         task_target: Vec3::ZERO,
                         task_mode: 0,
+                        task_dir: Vec3::ZERO,
+                        pace: MoveState::Still,
+                        steered: Instant::now(),
                         task_time: now,
                         crouched: false,
                         seat: None,
                         seat_task: None,
+                        climbing: Instant::now(),
                         leave_task: None,
                     },
                 );
@@ -1458,6 +1513,11 @@ impl Sync {
                 self.entering = Some((vehicle, seat, Instant::now(), false));
                 self.enter_jacking = jacking.is_some();
                 self.enter_warped = false;
+                self.enter_sure = false;
+                self.enter_tried = Instant::now() - Duration::from_secs(10);
+                self.enter_inside = game::player_ped().and_then(|me| self.seat_of_ped(me)).is_some_and(|(v, _)| v == vehicle);
+                self.hijack = (jacking.is_some() && !self.enter_inside)
+                    .then(|| self.vehicles.get(&vehicle).and_then(|v| veh_valid(v.handle)).map_or(0, |(_, vp)| unsafe { crate::mem::read(vp + game::VEH_DRIVER) }));
             }
             ServerMsg::EnterDenied { reason } => {
                 self.pending_req = None;
@@ -1467,7 +1527,14 @@ impl Sync {
                 let who = self.players.get(&by).map(|p| p.name.clone()).unwrap_or_else(|| "Someone".into());
                 game::help_message(&format!("{who} hijacked your ride!"));
                 self.my_seat = None;
-                self.ejected = Some((Instant::now(), vehicle));
+                self.entering = None;
+                // Someone riding with us pushes us out at once; from outside, they
+                // come and drag us out.
+                let rode_along = self.players.get(&by).is_some_and(|p| {
+                    p.seat.is_some_and(|(v, _)| v == vehicle) || p.ped.and_then(game::ped_ptr).and_then(|p| self.seat_of_ped(p)).is_some_and(|(v, _)| v == vehicle)
+                });
+                let since = if rode_along { Duration::from_secs(5) } else { Duration::ZERO };
+                self.ejected = Some((Instant::now() - since, vehicle));
             }
             ServerMsg::Traffic(cars) => {
                 let now = Instant::now();
@@ -1739,12 +1806,14 @@ impl Sync {
                     if rp.seat.map(|(v, _)| v) == Some(vid) {
                         rp.seat = None;
                         rp.leave_task = None;
+                        stay_put(rp);
                     }
                 }
             }
         }
         if let Some(me) = self.my_id {
-            if self.my_seat.map(|(v, _)| v) == Some(vid) && seat_of(me).is_none() {
+            // (a hijack that's still to happen isn't in there)
+            if self.hijack.is_none() && self.my_seat.map(|(v, _)| v) == Some(vid) && seat_of(me).is_none() {
                 self.my_seat = None;
                 self.entering = None;
             }
@@ -2035,6 +2104,7 @@ impl Sync {
                             Cmd::new(op::SET_CHAR_PROOFS).i(c).b(true).b(true).b(true).b(true).b(true).run();
                         }
                         Cmd::new(op::SET_CHAR_HEADING).i(c).f(deg(s.heading)).run();
+                        game::no_reactions(c);
                         o.handle = Some(c);
                         o.weapon = 0;
                     }
@@ -2063,7 +2133,15 @@ impl Sync {
                             Seat::Driver => game::VEH_DRIVER,
                             Seat::Passenger(i) => game::VEH_PASSENGERS + (i as usize).min(MAX_PASSENGERS - 1) * 4,
                         };
-                        if !in_car && unsafe { crate::mem::read::<usize>(vp + at) } == 0 {
+                        // (a player who's pulled them out is about to sit there)
+                        let taken = s.seat.and_then(|(id, seat)| {
+                            let v = self.vehicles.get(&id)?;
+                            Some(match seat {
+                                Seat::Driver => matches!(v.driver, Some(Occupant::Player(_))),
+                                Seat::Passenger(i) => matches!(v.passengers.get(i as usize), Some(Some(Occupant::Player(_)))),
+                            })
+                        });
+                        if !in_car && taken != Some(true) && unsafe { crate::mem::read::<usize>(vp + at) } == 0 {
                             warp_into(h, car, seat);
                         }
                         continue;
@@ -2514,7 +2592,8 @@ impl Sync {
 
     fn my_driven_vehicle(&self) -> Option<VehicleId> {
         match self.my_seat {
-            Some((v, Seat::Driver)) => Some(v),
+            // (until a hijack happens, someone else is driving it)
+            Some((v, Seat::Driver)) if self.hijack.is_none() => Some(v),
             _ => None,
         }
     }
@@ -2527,12 +2606,39 @@ impl Sync {
         // Finish or time out a granted entry.
         if let Some((vid, seat, since, issued)) = self.entering {
             let vh = self.vehicles.get(&vid).and_then(|v| veh_valid(v.handle));
-            if car.is_some() && vh.map(|(h, _)| h) == car {
+            let in_it = car.is_some() && vh.map(|(h, _)| h) == car;
+            if playing_any(pchar, &CLIMBING_IN) || unsafe { game::velocity(me) }.length() > 0.5 {
+                self.climbing = Instant::now();
+                self.enter_sure |= playing_any(pchar, &["CAR_getin_LHS", "CAR_getin_RHS"]);
+            }
+            let stalled = since.elapsed() > ENTER_LONGEST || since.elapsed() > ENTER_STALLED && self.climbing.elapsed() > ENTER_IDLE;
+            if let (Some(driver), Some((_, vp))) = (self.hijack, vh) {
+                let driver_now: usize = unsafe { crate::mem::read(vp + game::VEH_DRIVER) };
+                let pulling = playing_any(pchar, &["CAR_pullout_LHS", "CAR_pullout_RHS"]);
+                if in_it || pulling || (driver != 0 && driver_now != driver) {
+                    self.hijack_happens(vid);
+                }
+            }
+            let sits = vh.filter(|_| in_it).and_then(|(_, vp)| seat_in(vp, me));
+            if in_it && (sits == Some(seat) || !self.enter_inside) {
                 self.entering = None;
-            } else if since.elapsed() > Duration::from_secs(8) || vh.is_none() {
+            } else if since.elapsed() > Duration::from_secs(9) || vh.is_none() {
                 self.net.send(ClientMsg::ExitVehicle { vehicle: vid }, true);
-                self.entering = None;
-                self.my_seat = None;
+                self.forget_entry();
+            } else if in_it {
+                // changing seats: whoever's still in it has to go first
+                if self.enter_tried.elapsed() > Duration::from_millis(500) {
+                    self.enter_tried = Instant::now();
+                    let (h, vp) = vh.unwrap();
+                    turn_out(vp, seat, me);
+                    warp_into(pchar, h, seat);
+                    self.entering = Some((vid, seat, since, true));
+                }
+            } else if !issued && self.hijack.is_some() && since.elapsed() < Duration::from_millis(1200) && unsafe { game::velocity(vh.unwrap().1) }.length() > 1.5 {
+                // traffic stops for someone who wants in: give it a moment
+            } else if !issued && self.hijack.is_some() && unsafe { game::position(vh.unwrap().1).distance(game::position(me)) } > ENTER_RANGE + 5.0 {
+                self.net.send(ClientMsg::ExitVehicle { vehicle: vid }, true);
+                self.forget_entry(); // it's driven off
             } else if !issued {
                 let (h, vp) = vh.unwrap();
                 // The server gave us this seat, so anyone else in it on our screen is
@@ -2545,6 +2651,7 @@ impl Sync {
                 // drives is never perfectly still here): warp straight in instead.
                 let moving = unsafe { game::velocity(vp) }.length() > 1.5 || self.shop.warp == Some(vid);
                 if moving {
+                    turn_out(vp, seat, me);
                     warp_into(pchar, h, seat);
                     self.enter_warped = true;
                 } else {
@@ -2561,14 +2668,14 @@ impl Sync {
             } {
                 crate::log!("enter cancelled (walked away)");
                 self.net.send(ClientMsg::ExitVehicle { vehicle: vid }, true);
-                self.entering = None;
-                self.my_seat = None;
-            } else if !self.enter_warped && since.elapsed() > Duration::from_millis(3500) {
+                self.forget_entry();
+            } else if !self.enter_warped && stalled {
                 // door animation stalled (blocked door, car nudged): just get in
                 let (h, vp) = vh.unwrap();
                 if !self.enter_jacking {
                     self.clear_stale_occupant(vp, seat, me);
                 }
+                turn_out(vp, seat, me);
                 crate::log!("enter animation stalled; warping into {seat:?}");
                 warp_into(pchar, h, seat);
                 self.enter_warped = true;
@@ -2597,7 +2704,8 @@ impl Sync {
         }
 
         // In a car the server doesn't know we're in (e.g. put there by a story script).
-        if let (Some(h), None, None, None) = (car, self.my_seat, self.entering.as_ref(), self.pending_req.as_ref()) {
+        // (Not when we've just lost the seat: that'd be hijacking it right back.)
+        if let (Some(h), None, None, None, None) = (car, self.my_seat, self.entering.as_ref(), self.pending_req.as_ref(), self.ejected.as_ref()) {
             if self.auto_register_at.elapsed() > Duration::from_secs(2) {
                 let driving = game::vehicle_ptr(h).is_some_and(|v| unsafe { crate::mem::read::<usize>(v + game::VEH_DRIVER) } == me);
                 let npc_drives = self.vehicle_id_by_handle(h).and_then(|id| self.vehicles.get(&id)).is_some_and(|v| v.driver == Some(Occupant::Npc));
@@ -2605,16 +2713,19 @@ impl Sync {
                 // them, or it'd give us the wheel.
                 if driving || npc_drives || crate::story::role() != crate::story::Role::Host {
                     self.auto_register_at = Instant::now();
-                    self.request_enter_handle(h, driving || !npc_drives);
+                    // (only the wheel if we have it: someone else may be driving)
+                    self.request_enter_handle(h, driving);
                 }
             }
         }
 
-        // Ejected but still sitting there: get out.
+        // Ejected but still sitting there: out, next to the car.
         if let Some((t, _)) = self.ejected {
             if t.elapsed() > Duration::from_secs(4) {
-                if car.is_some() && self.my_seat.is_none() {
-                    Cmd::new(op::TASK_LEAVE_ANY_CAR).i(pchar).run();
+                if let (Some(vp), None) = (car.and_then(game::vehicle_ptr), self.my_seat) {
+                    let (p, (right, _, _)) = unsafe { (game::position(vp), game::rotation(vp)) };
+                    let out = p + right * -2.5;
+                    Cmd::new(op::WARP_CHAR_FROM_CAR_TO_COORD).i(pchar).f(out.x).f(out.y).f(out.z).run();
                 }
                 self.ejected = None;
             }
@@ -2724,16 +2835,50 @@ impl Sync {
         }
     }
 
-    fn update_f_key(&mut self, me: usize) {
+    /// The driver's coming out: now it's a hijack, and the others are told.
+    fn hijack_happens(&mut self, vid: VehicleId) {
+        self.hijack = None;
+        crate::log!("hijack of {vid} is happening");
+        self.net.send(ClientMsg::Hijacked { vehicle: vid }, true);
+        // as the server's answer will have it
+        if let Some(v) = self.vehicles.get_mut(&vid) {
+            v.driver = self.my_id.map(Occupant::Player);
+        }
+        for rp in self.players.values_mut().filter(|rp| rp.seat == Some((vid, Seat::Driver))) {
+            rp.seat = None;
+            rp.leave_task = Some(Instant::now());
+            stay_put(rp);
+        }
+    }
+
+    fn forget_entry(&mut self) {
+        self.entering = None;
+        self.my_seat = None;
+        self.hijack = None;
+    }
+
+    /// J: on to the next free seat.
+    fn update_seat_key(&mut self, car: Option<Handle>) {
+        let down = key_down(VK_J);
+        let was = std::mem::replace(&mut self.prev_j, down);
+        if !down || was || car.is_none() || self.entering.is_some() || self.pending_req.is_some() || self.enter_tried.elapsed() < Duration::from_millis(400) || self.in_story_scene() {
+            return;
+        }
+        if let Some((vehicle, _)) = self.my_seat {
+            self.net.send(ClientMsg::NextSeat { vehicle }, true);
+        }
+    }
+
+    fn update_f_key(&mut self, me: usize, pchar: Handle, car: Option<Handle>) {
         if let Some((vid, _, since, _)) = self.entering {
             // a fresh F press while walking to the car cancels it
             let down = key_down(VK_F) || key_down(VK_RETURN) && !self.menu.open; // (Enter's the menu's)
-            if down && !self.f_latch && since.elapsed() > Duration::from_millis(600) {
+            let too_late = self.enter_sure || self.enter_jacking && self.hijack.is_none(); // the driver's already out
+            if down && !self.f_latch && !too_late && car.is_none() && since.elapsed() > Duration::from_millis(600) {
                 crate::log!("enter cancelled");
                 Cmd::new(op::CLEAR_CHAR_TASKS).i(game::player_char()).run();
                 self.net.send(ClientMsg::ExitVehicle { vehicle: vid }, true);
-                self.entering = None;
-                self.my_seat = None;
+                self.forget_entry();
                 self.f_latch = true;
             }
             self.f_since = None;
@@ -2745,6 +2890,10 @@ impl Sync {
             }
             self.pending_req = None;
         }
+        if self.f_latch {
+            self.f_since = None; // still held from before
+            return;
+        }
         let down = key_down(VK_F) || key_down(VK_RETURN) && !self.menu.open; // (Enter's the menu's)
         match (down, self.f_since) {
             (true, None) => {
@@ -2754,12 +2903,23 @@ impl Sync {
             (true, Some(t)) if !self.f_fired && t.elapsed() >= HOLD_TO_HIJACK => {
                 self.f_fired = true;
                 self.f_latch = true;
-                self.request_enter_nearest(me, true);
+                match car {
+                    Some(h) => self.request_enter_handle(h, true),
+                    None => self.request_enter_nearest(me, true),
+                }
             }
             (false, Some(_)) => {
                 if !self.f_fired {
                     self.f_latch = true;
-                    self.request_enter_nearest(me, false);
+                    match car {
+                        None => self.request_enter_nearest(me, false),
+                        Some(_) if self.leaving.elapsed() > Duration::from_secs(2) => {
+                            // (at speed, the game makes a jump of it)
+                            self.leaving = Instant::now();
+                            Cmd::new(op::TASK_LEAVE_ANY_CAR).i(pchar).run();
+                        }
+                        Some(_) => {}
+                    }
                 }
                 self.f_since = None;
             }
@@ -2835,6 +2995,7 @@ impl Sync {
         let look = &self.appearance;
         let last_as_cj = &mut self.last_as_cj;
         let mut upgraded = false;
+        let my_car = self.my_seat.map(|(v, _)| v);
         for rp in self.players.values_mut() {
             if ped_valid(rp.ped).is_none() {
                 rp.ped = None;
@@ -2849,7 +3010,10 @@ impl Sync {
             // Out of the server's range: what we have is where we last saw them.
             // Where they really are comes once a second, for the map.
             let heard = seat_vehicle.and(rp.seat).and_then(|(vid, _)| vehicles.get(&vid)).map_or(rp.heard, |v| v.heard.max(rp.heard));
-            if moved_on(anchor, rp.far_pos, heard) {
+            // (someone in the same car as us can't be: when the car's put somewhere
+            // else, that second-old position is just behind)
+            let with_us = my_car.is_some() && rp.seat.map(|(v, _)| v) == my_car;
+            if !with_us && moved_on(anchor, rp.far_pos, heard) {
                 if rp.ped.is_some() {
                     crate::log!("{} is far away now", rp.name);
                     destroy_remote_ped(rp);
@@ -2894,8 +3058,19 @@ impl Sync {
                 rp.leave_task = None;
                 let inside = Cmd::new(op::IS_CHAR_IN_CAR).i(ped).i(vh).run().cond;
                 if inside {
+                    let changed = seat_in(vp, pp).is_some_and(|s| s != seat);
+                    if changed && rp.seat_task.is_none_or(|t| t.elapsed() > Duration::from_millis(500)) {
+                        // they've changed seats
+                        rp.seat_task = Some(Instant::now());
+                        if turn_out(vp, seat, pp) {
+                            warp_into(ped, vh, seat);
+                        }
+                    }
                     remote_drive_by(rp, ped, seat);
                     continue;
+                }
+                if playing_any(ped, &CLIMBING_IN) {
+                    rp.climbing = Instant::now();
                 }
                 let near = unsafe { game::position(pp).distance(game::position(vp)) } < 10.0;
                 // Never use the door animation on a moving car (it fails) or into a
@@ -2929,14 +3104,16 @@ impl Sync {
                         };
                         rp.seat_task = Some(Instant::now());
                     }
-                    Some(t) if t.elapsed() < Duration::from_millis(3500) => {}
+                    Some(t) if t.elapsed() < ENTER_LONGEST && (t.elapsed() < ENTER_STALLED || rp.climbing.elapsed() < ENTER_IDLE) => {}
                     _ => {
                         // Too far, or the animation got stuck: warp in.
-                        match seat {
-                            Seat::Driver => Cmd::new(op::WARP_CHAR_INTO_CAR).i(ped).i(vh).run(),
-                            Seat::Passenger(i) => Cmd::new(op::WARP_CHAR_INTO_CAR_AS_PASSENGER).i(ped).i(vh).i(i as i32).run(),
-                        };
-                        rp.seat_task = Some(Instant::now());
+                        if turn_out(vp, seat, pp) {
+                            warp_into(ped, vh, seat);
+                            rp.seat_task = Some(Instant::now());
+                        } else {
+                            // we're still in it ourselves: again in a moment
+                            rp.seat_task = Some(Instant::now() - ENTER_LONGEST + Duration::from_millis(300));
+                        }
                     }
                 }
                 continue;
@@ -2944,11 +3121,30 @@ impl Sync {
 
             // Should be on foot.
             if Cmd::new(op::IS_CHAR_IN_ANY_CAR).i(ped).run().cond {
-                if rp.leave_task.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
-                    Cmd::new(op::TASK_LEAVE_ANY_CAR).i(ped).run();
-                    rp.leave_task = Some(Instant::now());
+                let car = Cmd::new(op::STORE_CAR_CHAR_IS_IN_NO_SAVE).i(ped).out(0).run().handle(0);
+                // (asked to get out, they'd wait for a moving one to stop)
+                let moving = game::vehicle_ptr(car).is_some_and(|p| unsafe { game::velocity(p) }.length() > 2.0);
+                match rp.leave_task {
+                    None if moving => {
+                        Cmd::new(op::TASK_LEAVE_CAR_IMMEDIATELY).i(ped).i(car).run();
+                        rp.leave_task = Some(Instant::now());
+                    }
+                    None => {
+                        Cmd::new(op::TASK_LEAVE_ANY_CAR).i(ped).run();
+                        rp.leave_task = Some(Instant::now());
+                    }
+                    Some(t) if t.elapsed() > if moving { Duration::from_millis(700) } else { Duration::from_secs(3) } => {
+                        let p = rp.state.pos;
+                        Cmd::new(op::WARP_CHAR_FROM_CAR_TO_COORD).i(ped).f(p.x).f(p.y).f(p.z).run();
+                    }
+                    _ => {}
                 }
                 continue;
+            }
+            // They were on their way into a car and thought better of it.
+            if rp.seat_task.take().is_some() && rp.leave_task.is_none() {
+                Cmd::new(op::CLEAR_CHAR_TASKS_IMMEDIATELY).i(ped).run();
+                rp.task_mode = 0;
             }
             let power = rp.state.power;
             if power & (protocol::POWER_AURA | protocol::POWER_FLYING) != 0 {
@@ -3007,6 +3203,7 @@ impl Sync {
                 && !mine
                 && online
                 && match v.driver {
+                    _ if self.my_seat.is_some_and(|s| s.0 == id) => false, // never from under us
                     Some(Occupant::Player(p)) => self.players.get(&p).is_some_and(|rp| moved_on(pos, rp.far_pos, v.heard)),
                     _ => v.owner != my_id && v.heard.elapsed() > Duration::from_secs(8),
                 };
@@ -3472,6 +3669,7 @@ fn spawn_remote_ped(rp: &mut RemotePlayer, at: Vec3, can_build_cj: bool, look: &
             crate::mem::write::<f32>(p + game::PED_HEALTH, STANDIN_HEALTH);
         }
     }
+    game::no_reactions(h);
     // It fires where the real player aimed: no NPC spread, no NPC fire delay.
     Cmd::new(op::SET_CHAR_ACCURACY).i(h).i(100).run();
     Cmd::new(op::SET_CHAR_SHOOT_RATE).i(h).i(100).run();
@@ -3485,6 +3683,53 @@ fn spawn_remote_ped(rp: &mut RemotePlayer, at: Vec3, can_build_cj: bool, look: &
     rp.seat_task = None;
     rp.crouched = false;
     rp.weapon = 0;
+}
+
+/// Where in the car this ped sits.
+fn seat_in(vp: usize, ped: usize) -> Option<Seat> {
+    unsafe {
+        if crate::mem::read::<usize>(vp + game::VEH_DRIVER) == ped {
+            return Some(Seat::Driver);
+        }
+        (0..MAX_PASSENGERS).find(|i| crate::mem::read::<usize>(vp + game::VEH_PASSENGERS + i * 4) == ped).map(|i| Seat::Passenger(i as u8))
+    }
+}
+
+/// Empties a seat for `who`: whoever has it ends up next to the car. False if
+/// that's us: only our own game gets us out.
+fn turn_out(vp: usize, seat: Seat, who: usize) -> bool {
+    let at = match seat {
+        Seat::Driver => game::VEH_DRIVER,
+        Seat::Passenger(i) => game::VEH_PASSENGERS + (i as usize).min(MAX_PASSENGERS - 1) * 4,
+    };
+    let occ: usize = unsafe { crate::mem::read(vp + at) };
+    if occ == 0 || occ == who {
+        return true;
+    }
+    if Some(occ) == game::player_ped() {
+        return false;
+    }
+    if let Some(h) = game::ped_handle(occ) {
+        let (p, (r, _, _)) = unsafe { (game::position(vp), game::rotation(vp)) };
+        let out = p + r * if seat == Seat::Driver { -2.5 } else { 2.5 };
+        Cmd::new(op::WARP_CHAR_FROM_CAR_TO_COORD).i(h).f(out.x).f(out.y).f(out.z).run();
+    }
+    true
+}
+
+fn playing_any(ped: Handle, anims: &[&str]) -> bool {
+    anims.iter().any(|a| Cmd::new(op::IS_CHAR_PLAYING_ANIM).i(ped).s(a).run().cond)
+}
+
+/// Out of the car, until we hear where they go: what we last heard of them on
+/// foot is from before they got in.
+fn stay_put(rp: &mut RemotePlayer) {
+    let Some((h, p)) = ped_valid(rp.ped) else { return };
+    if Cmd::new(op::IS_CHAR_IN_ANY_CAR).i(h).run().cond {
+        rp.timeline.clear();
+        rp.state = OnFootState { pos: unsafe { game::position(p) }, heading: unsafe { game::heading(p) }, health: rp.state.health, armor: rp.state.armor, weapon: rp.state.weapon, ..Default::default() };
+        rp.state_time = Instant::now();
+    }
 }
 
 fn warp_into(ped: Handle, car: Handle, seat: Seat) {
@@ -3766,16 +4011,18 @@ fn destroy_remote_ped(rp: &mut RemotePlayer) {
 /// Drive the stand-in ped with native locomotion tasks toward where the real
 /// player is (slightly extrapolated), so the game's own walk/run/sprint blend plays.
 fn steer_remote_ped(rp: &mut RemotePlayer, ped: Handle, pp: usize) {
+    let dt = rp.steered.elapsed().as_secs_f32().min(0.1);
+    rp.steered = Instant::now();
     let age = rp.state_time.elapsed().as_secs_f32().min(0.4);
-    let target = rp.state.pos + rp.state.vel * (age + 0.1);
+    let target = rp.state.pos + rp.state.vel * age;
     let cur = unsafe { game::position(pp) };
     let err = target - cur;
     let dist = err.length_2d();
 
     if dist > 8.0 || err.z.abs() > 5.0 {
+        stand_still(rp, ped);
         Cmd::new(op::SET_CHAR_COORDINATES).i(ped).f(target.x).f(target.y).f(target.z - 1.0).run();
         Cmd::new(op::SET_CHAR_HEADING).i(ped).f(deg(rp.state.heading)).run();
-        rp.task_mode = 0;
         return;
     }
 
@@ -3784,29 +4031,30 @@ fn steer_remote_ped(rp: &mut RemotePlayer, ped: Handle, pp: usize) {
         rp.crouched = rp.state.crouched;
     }
 
-    // Standing still (by speed, not just the label): settle on the exact spot.
-    let moving = rp.state.vel.length_2d() > 0.4 && rp.state.move_state != MoveState::Still;
-    let mode = match rp.state.move_state {
-        _ if !moving && dist < 0.6 => 0,
-        _ if !moving => game::MOVE_WALK,
-        MoveState::Still | MoveState::Walk => game::MOVE_WALK,
-        MoveState::Run => game::MOVE_RUN,
-        MoveState::Sprint => game::MOVE_SPRINT,
+    // The walking itself is the game's, at its own speed, which isn't quite the
+    // real player's (CJ runs faster than most). Without this the copy trails
+    // metres behind or overtakes them and turns back. Little by little, so it
+    // doesn't show.
+    let ease = |gain: f32, most: f32| {
+        let step = err * (gain * dt).min(1.0);
+        let step = step * (most * dt / step.length_2d().max(1e-6)).min(1.0);
+        unsafe { game::shift(pp, step.x, step.y) };
     };
-    if !moving && (0.6..1.5).contains(&dist) {
-        // one small snap onto the spot reads better than walking back and forth
-        if rp.task_time.elapsed() > Duration::from_millis(500) {
-            Cmd::new(op::SET_CHAR_COORDINATES).i(ped).f(target.x).f(target.y).f(target.z - 1.0).run();
-            Cmd::new(op::SET_CHAR_HEADING).i(ped).f(deg(rp.state.heading)).run();
-            rp.task_time = Instant::now();
-            rp.task_mode = 0;
+
+    let speed = rp.state.vel.length_2d();
+    rp.pace = MoveState::follow(rp.pace, speed);
+    if rp.pace == MoveState::Still {
+        if dist > 1.5 {
+            // walk to the exact spot (past it, they'd pace back and forth)
+            let mode = if dist > 4.0 { game::MOVE_RUN } else { game::MOVE_WALK };
+            if mode != rp.task_mode || target.distance(rp.task_target) > 0.5 || rp.task_time.elapsed() > Duration::from_secs(2) {
+                walk_to(rp, ped, target, Vec3::ZERO, mode);
+            }
+            return;
         }
-        return;
-    }
-    if mode == 0 {
-        if rp.task_mode != 0 {
-            Cmd::new(op::CLEAR_CHAR_TASKS).i(ped).run();
-            rp.task_mode = 0;
+        stand_still(rp, ped);
+        if dist > 0.02 {
+            ease(6.0, 3.0);
         }
         let h = unsafe { game::heading(pp) };
         if wrap_angle(rp.state.heading - h).abs() > 0.25 {
@@ -3814,22 +4062,36 @@ fn steer_remote_ped(rp: &mut RemotePlayer, ped: Handle, pp: usize) {
         }
         return;
     }
-    // Aim past the target along the travel direction so the ped never
-    // decelerates between network updates.
-    // Moving: aim past the target along the travel direction so the ped never
-    // decelerates between updates. Not moving: walk to the exact spot (aiming
-    // past it made a standing player's copy pace back and forth).
-    let goal = if moving {
-        let dir = rp.state.vel * (1.0 / rp.state.vel.length_2d());
-        target + Vec3::new(dir.x, dir.y, 0.0) * 2.0
-    } else {
-        target
+
+    let mode = match rp.pace {
+        MoveState::Still | MoveState::Walk => game::MOVE_WALK,
+        MoveState::Run => game::MOVE_RUN,
+        MoveState::Sprint => game::MOVE_SPRINT,
     };
-    if mode != rp.task_mode || goal.distance(rp.task_target) > 1.0 || rp.task_time.elapsed() > Duration::from_millis(500) {
-        Cmd::new(op::TASK_GO_STRAIGHT_TO_COORD).i(ped).f(goal.x).f(goal.y).f(goal.z).i(mode).i(20000).run();
-        rp.task_target = goal;
-        rp.task_mode = mode;
-        rp.task_time = Instant::now();
+    ease(5.0, 2.0 + 2.0 * dist);
+    // Aim well past them, so the copy never gets there and slows down; a new
+    // order only when they turn, change pace, or it's nearly there after all.
+    let dir = Vec3::new(rp.state.vel.x, rp.state.vel.y, 0.0) * (1.0 / speed.max(0.01));
+    let left = rp.task_target - cur;
+    let turned = dir.x * rp.task_dir.x + dir.y * rp.task_dir.y < 0.985;
+    if mode != rp.task_mode || turned || left.x * dir.x + left.y * dir.y < 4.0 || rp.task_time.elapsed() > Duration::from_secs(3) {
+        walk_to(rp, ped, target + dir * 10.0, dir, mode);
+    }
+}
+
+fn walk_to(rp: &mut RemotePlayer, ped: Handle, goal: Vec3, dir: Vec3, mode: i32) {
+    Cmd::new(op::TASK_GO_STRAIGHT_TO_COORD).i(ped).f(goal.x).f(goal.y).f(goal.z).i(mode).i(20000).run();
+    rp.task_target = goal;
+    rp.task_dir = dir;
+    rp.task_mode = mode;
+    rp.task_time = Instant::now();
+}
+
+/// Takes back the order to walk: left alone, it goes on for 20 seconds.
+fn stand_still(rp: &mut RemotePlayer, ped: Handle) {
+    if rp.task_mode != 0 {
+        Cmd::new(op::CLEAR_CHAR_TASKS).i(ped).run();
+        rp.task_mode = 0;
     }
 }
 

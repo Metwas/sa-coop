@@ -19,6 +19,8 @@ struct Watching {
     back_to: Option<(Vec3, f32, u8)>,
     door: Vec3,
     cam: (Vec3, Vec3),
+    /// it's over, and we're waiting for the car to be outside
+    over: Option<Instant>,
 }
 
 pub(super) struct Shop {
@@ -92,6 +94,12 @@ impl Shop {
             discard: vec![],
         }
     }
+}
+
+/// In the interior of one of the shops.
+fn in_shop(me: usize) -> bool {
+    let pos = unsafe { game::position(me) };
+    SHOPS.iter().any(|s| pos.distance(*s) < 60.0)
 }
 
 impl Sync {
@@ -229,7 +237,7 @@ impl Sync {
             self.shop.enough = None;
         }
         let dead = Cmd::new(op::IS_CHAR_DEAD).i(pchar).run().cond;
-        if let Some(w) = &self.shop.watching {
+        if let Some(w) = &mut self.shop.watching {
             let view = self.shop.views.get(&w.by).map(|v| v.0).filter(|v| v.vehicle == w.vehicle);
             let left_car = w.back_to.is_none() && self.my_seat.map(|s| s.0) != Some(w.vehicle);
             let had_enough = w.back_to.is_some() && self.chat.is_none() && !self.menu.open && key_down(VK_Y);
@@ -237,8 +245,15 @@ impl Sync {
                 self.shop.enough = Some(w.by);
             }
             match view {
-                Some(v) if online && !dead && !left_car && !had_enough => self.keep_watching(v),
-                _ => self.stop_watching(pchar),
+                Some(v) if online && !dead && !left_car && !had_enough => {
+                    w.over = None;
+                    self.keep_watching(v);
+                }
+                // The car's still in there: it leaves a moment after the driver's.
+                // Outdoors again before that, we'd be standing in the shop's own
+                // doorway (CARMOD1-3), and the game would take us back inside.
+                _ if !dead && !left_car && w.back_to.is_none() && in_shop(me) && w.over.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(5) => {}
+                _ => self.stop_watching(me, pchar),
             }
             return;
         }
@@ -274,7 +289,7 @@ impl Sync {
         Cmd::new(op::DO_FADE).i(300).i(1).run();
         let who = self.players.get(&by).map(|p| p.name.clone()).unwrap_or_default();
         game::help_quick(&if riding { format!("{who} is modifying the car") } else { format!("{who} is modifying the car. ~y~Y~w~: stop watching") });
-        self.shop.watching = Some(Watching { by, vehicle: v.vehicle, back_to, door: v.door, cam: (Vec3::ZERO, Vec3::ZERO) });
+        self.shop.watching = Some(Watching { by, vehicle: v.vehicle, back_to, door: v.door, cam: (Vec3::ZERO, Vec3::ZERO), over: None });
         self.keep_watching(v);
     }
 
@@ -300,12 +315,19 @@ impl Sync {
         }
     }
 
-    fn stop_watching(&mut self, pchar: Handle) {
+    fn stop_watching(&mut self, me: usize, pchar: Handle) {
         let Some(w) = self.shop.watching.take() else { return };
         crate::log!("no longer watching the mod shop");
         self.set_car_area(w.vehicle, 0);
         match w.back_to {
             Some((pos, heading, area)) => linked::put_player(pchar, pos, heading, area),
+            // lost the seat in there, or the car never came out: to the door by ourselves
+            None if in_shop(me) => {
+                if Cmd::new(op::IS_CHAR_IN_ANY_CAR).i(pchar).run().cond {
+                    Cmd::new(op::WARP_CHAR_FROM_CAR_TO_COORD).i(pchar).f(w.door.x).f(w.door.y).f(w.door.z).run();
+                }
+                linked::put_player(pchar, w.door, 0.0, 0)
+            }
             None => {
                 Cmd::new(op::SET_AREA_VISIBLE).i(0).run();
                 Cmd::new(op::SET_CHAR_AREA_VISIBLE).i(pchar).i(0).run();

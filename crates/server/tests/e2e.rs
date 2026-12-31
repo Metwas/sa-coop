@@ -112,6 +112,7 @@ fn seats_hijack_traffic_discovery_and_missions() {
     b.send(ClientMsg::EnterRequest { vehicle: VehicleRef::Net(vid), hijack: true, max_passengers: 3 }, true);
     let g = b.wait(|m| matches!(m, ServerMsg::EnterGranted { .. }), "hijack granted");
     assert_eq!(g, ServerMsg::EnterGranted { vehicle: vid, seat: Seat::Driver, jacking: Some(Occupant::Player(a.id)) });
+    b.send(ClientMsg::Hijacked { vehicle: vid }, true);
     a.wait(|m| matches!(m, ServerMsg::Ejected { vehicle, by } if *vehicle == vid && *by == b.id), "alice ejected");
 
     // Car full: a 2-seater with a driver and its one passenger seat taken.

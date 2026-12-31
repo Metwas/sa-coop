@@ -402,7 +402,7 @@ impl Sync {
         }
     }
 
-    fn seat_of_ped(&self, p: usize) -> Option<(VehicleId, Seat)> {
+    pub(super) fn seat_of_ped(&self, p: usize) -> Option<(VehicleId, Seat)> {
         unsafe {
             let car: usize = crate::mem::read(p + game::PED_VEHICLE);
             let id = self.vehicle_id_by_handle(game::vehicle_handle(car)?)?;

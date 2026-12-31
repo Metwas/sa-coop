@@ -17,12 +17,17 @@ pub const INTERP_DELAY_MS: f64 = 110.0;
 /// Longest we keep moving an entity past its newest state when packets stop.
 pub const MAX_EXTRAPOLATE_MS: f64 = 250.0;
 const KEEP: usize = 32;
+/// Nothing gets this far (m) between two states by moving: it was put there (a
+/// mod shop, a mission), and doesn't pass through what's in between.
+const JUMP: f32 = 40.0;
 
 pub trait Interpolate: Copy {
     /// Blend `self` (at f = 0) toward `b` (at f = 1).
     fn lerp(&self, b: &Self, f: f32) -> Self;
     /// Move `self` forward `secs` along its velocity.
     fn extrapolate(&self, secs: f32) -> Self;
+    fn place(&self) -> Vec3;
+    fn speed(&self) -> f32;
 }
 
 #[derive(Clone, Debug, Default)]
@@ -84,6 +89,10 @@ impl<S: Interpolate> Timeline<S> {
             let (ta, tb) = (*ta as f64, *tb as f64);
             if rt <= tb {
                 let f = ((rt - ta) / (tb - ta).max(1.0)) as f32;
+                let moving = a.speed().max(b.speed()) * ((tb - ta) / 1000.0) as f32;
+                if a.place().distance(b.place()) > JUMP + 2.0 * moving {
+                    return Some(if rt < tb { *a } else { *b });
+                }
                 return Some(a.lerp(b, f.clamp(0.0, 1.0)));
             }
         }
@@ -132,6 +141,12 @@ impl Interpolate for OnFootState {
         out.pos = self.pos + self.vel * secs;
         out
     }
+    fn place(&self) -> Vec3 {
+        self.pos
+    }
+    fn speed(&self) -> f32 {
+        self.vel.length()
+    }
 }
 
 impl Interpolate for VehicleState {
@@ -157,6 +172,12 @@ impl Interpolate for VehicleState {
         let mut out = *self;
         out.pos = self.pos + self.vel * secs;
         out
+    }
+    fn place(&self) -> Vec3 {
+        self.pos
+    }
+    fn speed(&self) -> f32 {
+        self.vel.length()
     }
 }
 
@@ -203,6 +224,19 @@ mod tests {
         // 1 s after the last packet: extrapolation capped at MAX_EXTRAPOLATE_MS
         let s = tl.sample(2050.0 + INTERP_DELAY_MS).unwrap();
         assert!((s.pos.x - (0.5 + 10.0 * (MAX_EXTRAPOLATE_MS as f32 / 1000.0))).abs() < 1e-3, "{}", s.pos.x);
+    }
+
+    #[test]
+    fn a_jump_is_not_a_flight() {
+        let mut tl = Timeline::new();
+        tl.push(1000, 1000.0, st(0.0, 0.0));
+        tl.push(2000, 2000.0, st(1500.0, 0.0)); // out of the mod shop, after loading
+        tl.push(2050, 2050.0, st(1501.0, 20.0));
+        let at = |t: f64| tl.sample(t + INTERP_DELAY_MS).unwrap().pos.x;
+        assert_eq!((at(1500.0), at(1990.0), at(2000.0)), (0.0, 0.0, 1500.0));
+        // fast, and a second without packets: still moving
+        tl.push(3050, 3050.0, st(1571.0, 70.0));
+        assert!((tl.sample(2550.0 + INTERP_DELAY_MS).unwrap().pos.x - 1536.0).abs() < 0.1);
     }
 
     #[test]

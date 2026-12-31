@@ -299,6 +299,36 @@ pub unsafe fn heading(ent: usize) -> f32 {
 }
 
 /// Velocity in m/s.
+/// A byte for each set of reactions loaded by a script.
+const REACTIONS_USED: usize = 0x00C0_B01C;
+const REACTIONS_MAX: usize = 20;
+
+/// Takes away a ped's own reactions: a copy that a gunshot or a stolen car
+/// frightens runs off while the real one stands still. Missions do the same.
+pub fn no_reactions(ped: Handle) {
+    static EMPTY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+    use std::sync::atomic::Ordering::Relaxed;
+    let slot = |h: i32| (h as usize) & 0xFFFF;
+    // (loading a save clears them)
+    let there = |h: i32| h >= 0 && slot(h) < REACTIONS_MAX && unsafe { read::<u8>(REACTIONS_USED + slot(h)) } != 0;
+    if !there(EMPTY.load(Relaxed)) {
+        EMPTY.store(Cmd::new(op::LOAD_CHAR_DECISION_MAKER).i(0).out(0).run().handle(0), Relaxed);
+    }
+    let h = EMPTY.load(Relaxed);
+    if there(h) {
+        Cmd::new(op::SET_CHAR_DECISION_MAKER).i(ped).i(h).run();
+    }
+}
+
+/// Moves a ped a little, as it is.
+pub unsafe fn shift(ent: usize, x: f32, y: f32) {
+    let m = matrix(ent);
+    if m != 0 {
+        write::<f32>(m + MAT_POS, read::<f32>(m + MAT_POS) + x);
+        write::<f32>(m + MAT_POS + 4, read::<f32>(m + MAT_POS + 4) + y);
+    }
+}
+
 pub unsafe fn velocity(ent: usize) -> Vec3 {
     read_vec(ent + PHYS_MOVE_SPEED) * SPEED_SCALE
 }
@@ -679,7 +709,13 @@ pub mod op {
     pub const TASK_ENTER_CAR_AS_DRIVER: u16 = 0x05CB;
     pub const TASK_GO_STRAIGHT_TO_COORD: u16 = 0x05D3;
     pub const TASK_LEAVE_ANY_CAR: u16 = 0x0633;
+    /// also when it's moving: they roll out
+    pub const TASK_LEAVE_CAR_IMMEDIATELY: u16 = 0x0622;
     pub const CLEAR_CHAR_TASKS: u16 = 0x0687;
+    pub const LOAD_CHAR_DECISION_MAKER: u16 = 0x060A;
+    pub const SET_CHAR_DECISION_MAKER: u16 = 0x060B;
+    /// also stops what can't be interrupted, like climbing into a car
+    pub const CLEAR_CHAR_TASKS_IMMEDIATELY: u16 = 0x0792;
     pub const BUILD_PLAYER_MODEL: u16 = 0x070D;
     pub const GIVE_PLAYER_CLOTHES_OUTSIDE_SHOP: u16 = 0x087B;
     pub const SET_PLAYER_MODEL: u16 = 0x09C7;
@@ -902,7 +938,7 @@ const TASK_ORDERS_SPARE: usize = 16;
 /// to the last ones, or if there's no room for it.
 fn room_for_task(code: &[u8]) -> bool {
     let op = u16::from_le_bytes([code[0], code[1]]);
-    let task = [op::TASK_PLAY_ANIM, op::TASK_DRIVE_BY, op::TASK_AIM_GUN_AT_COORD, op::TASK_SHOOT_AT_COORD, op::TASK_TOGGLE_DUCK, op::TASK_ENTER_CAR_AS_PASSENGER, op::TASK_ENTER_CAR_AS_DRIVER, op::TASK_GO_STRAIGHT_TO_COORD, op::TASK_LEAVE_ANY_CAR];
+    let task = [op::TASK_PLAY_ANIM, op::TASK_DRIVE_BY, op::TASK_AIM_GUN_AT_COORD, op::TASK_SHOOT_AT_COORD, op::TASK_TOGGLE_DUCK, op::TASK_ENTER_CAR_AS_PASSENGER, op::TASK_ENTER_CAR_AS_DRIVER, op::TASK_GO_STRAIGHT_TO_COORD, op::TASK_LEAVE_ANY_CAR, op::TASK_LEAVE_CAR_IMMEDIATELY];
     if !task.contains(&op) || code.len() < 7 || code[2] != 0x01 {
         return true;
     }
