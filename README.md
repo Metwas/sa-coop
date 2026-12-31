@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.jpg" alt="SA Co-op, with the in-game mod menu open on Tune my vehicle next to a green lowrider">
+  <img src="docs/banner.jpg" alt="SA Co-op: Coop &amp; Stuff">
 </p>
 
 <p align="center">
